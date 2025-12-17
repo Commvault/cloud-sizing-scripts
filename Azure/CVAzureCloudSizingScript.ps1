@@ -742,7 +742,7 @@ foreach ($sub in $subs) {
             }
             }
             
-            # Get a list of all VMs that have MSSQL in them (similar to Rubrik script approach)
+            # Get a list of all VMs that have MSSQL in them
             try {
                 Write-Host "Identifying SQL Server VMs in subscription $($sub.Name)" -ForegroundColor Green
                 $sqlVMs = Get-AzSqlVM -ErrorAction SilentlyContinue
