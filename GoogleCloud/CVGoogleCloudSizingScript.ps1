@@ -1165,6 +1165,7 @@ function Get-WorkloadFromMonitoringFilter {
     if ($f -match 'bigtable.googleapis.com/disk/bytes_used') { return 'Database' }
     if ($f -match 'bigquery.googleapis.com/storage/logical_bytes|bigquery.googleapis.com/storage/stored_bytes') { return 'Database' }
     if ($f -match 'alloydb.googleapis.com/cluster/storage/usage') { return 'Database' }
+    if ($f -match 'firestore.googleapis.com/document/storage/size|firestore.googleapis.com/document/count') { return 'Database' }
 
     return 'Monitoring'
 }
@@ -1179,6 +1180,7 @@ function Get-ComponentFromMonitoringFilter {
     if ($f -match 'bigtable.googleapis.com/disk/bytes_used') { return 'Bigtable' }
     if ($f -match 'bigquery.googleapis.com/storage/logical_bytes|bigquery.googleapis.com/storage/stored_bytes') { return 'BigQuery' }
     if ($f -match 'alloydb.googleapis.com/cluster/storage/usage') { return 'AlloyDB' }
+    if ($f -match 'firestore.googleapis.com/document/storage/size|firestore.googleapis.com/document/count') { return 'Firestore' }
     if ($f -match 'kubernetes.io/persistentvolume/capacity_bytes') { return 'GKE' }
     if ($f -match 'storage.googleapis.com/storage/total_bytes') { return 'Storage' }
 
@@ -1403,6 +1405,7 @@ function Write-DbWorkloadCsvWithSummary {
         'BigtableInstance' { @('Bigtable') }
         'BigQueryDataset' { @('BigQuery') }
         'AlloyDBCluster' { @('AlloyDB') }
+        'FirestoreDatabase' { @('Firestore') }
         default { @() }
         }
     )
@@ -2219,6 +2222,44 @@ function Get-ProjectFileShareInventoryApi {
     return $rows.ToArray()
 }
 
+function Get-FirestoreStorageSizeMapMonitoring {
+    param([Parameter(Mandatory)][string]$ProjectId)
+
+    $map = @{}
+    $series = Get-MonitoringSeries -ProjectId $ProjectId -Filter 'metric.type="firestore.googleapis.com/document/storage/size" AND resource.type="firestore.googleapis.com/Database"' -LookbackHours $MetricLookbackHours
+    foreach ($s in @($series)) {
+        $dbId = $null
+        try { $dbId = [string]$s.resource.labels.database_id } catch {}
+        if (-not $dbId) { continue }
+        $v = Get-TimeSeriesValue -Series $s
+        if (-not $map.ContainsKey($dbId)) { $map[$dbId] = [decimal]0 }
+        if ($v -gt $map[$dbId]) { $map[$dbId] = $v }
+    }
+    return $map
+}
+
+function Get-FirestoreDocumentCountMapMonitoring {
+    param([Parameter(Mandatory)][string]$ProjectId)
+
+    # Returns @{ "databaseId|collectionPrefix" -> count } using max value per series.
+    # The collection_prefix label on this metric identifies root-level collections (and subcollection paths).
+    $map = @{}
+    $series = Get-MonitoringSeries -ProjectId $ProjectId -Filter 'metric.type="firestore.googleapis.com/document/count" AND resource.type="firestore.googleapis.com/Database"' -LookbackHours $MetricLookbackHours
+    foreach ($s in @($series)) {
+        $dbId = $null
+        $collPrefix = $null
+        try { $dbId = [string]$s.resource.labels.database_id } catch {}
+        try { $collPrefix = [string]$s.metric.labels.collection_prefix } catch {}
+        if (-not $dbId) { continue }
+        if (-not $collPrefix) { $collPrefix = '' }
+        $v = Get-TimeSeriesValue -Series $s
+        $k = ("{0}|{1}" -f $dbId,$collPrefix)
+        if (-not $map.ContainsKey($k)) { $map[$k] = [decimal]0 }
+        if ($v -gt $map[$k]) { $map[$k] = $v }
+    }
+    return $map
+}
+
 function Get-SpannerStorageMapMonitoring {
     param([Parameter(Mandatory)][string]$ProjectId)
 
@@ -2722,7 +2763,133 @@ function Get-ProjectDatabaseInventoryApi {
         Write-Log -Level WARN -Message ("[DB][AlloyDB] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
     }
 
-    return $rows.ToArray()
+    # Firestore databases
+    $firestoreStorageMap = Get-FirestoreStorageSizeMapMonitoring -ProjectId $ProjectId
+    $firestoreDocCountMap = Get-FirestoreDocumentCountMapMonitoring -ProjectId $ProjectId
+    $firestoreCollectionRows = New-Object System.Collections.Generic.List[object]
+    try {
+        $fsDbBase = "https://firestore.googleapis.com/v1/projects/$ProjectId/databases"
+        $fsDbResp = $null
+        try { $fsDbResp = Invoke-GcpApi -Uri $fsDbBase } catch {
+            Write-Log -Level WARN -Message ("[DB][Firestore] Project={0} database list failed: {1}" -f $ProjectId,$_.Exception.Message)
+        }
+        foreach ($db in @((Get-OptionalPropertyValue -Object $fsDbResp -Name 'databases' -Default @()))) {
+            $dbFullName = [string](Get-OptionalPropertyValue -Object $db -Name 'name')
+            $databaseId = if ($dbFullName) { ($dbFullName -split '/')[-1] } else { '' }
+            if (-not $databaseId) { continue }
+
+            $locationId = [string](Get-OptionalPropertyValue -Object $db -Name 'locationId')
+            $dbType     = [string](Get-OptionalPropertyValue -Object $db -Name 'type')
+            $dbState    = [string](Get-OptionalPropertyValue -Object $db -Name 'state')
+
+            $storageBytes = if ($firestoreStorageMap.ContainsKey($databaseId)) { $firestoreStorageMap[$databaseId] } else { [decimal]0 }
+            $fsSize = Get-SizeFacetsFromBytes -Bytes $storageBytes -Scale 6
+
+            # listCollectionIds is only supported for FIRESTORE_NATIVE mode.
+            # DATASTORE_MODE uses the Datastore API (no Firestore document model).
+            # MongoDB-compatible databases (may appear as FIRESTORE_NATIVE but use MongoDB wire protocol)
+            # reject the Firestore listCollectionIds endpoint with HTTP 400.
+            $collectionIds    = New-Object System.Collections.Generic.List[string]
+            $collEnumSkipped  = $false
+            $collEnumSkipNote = ''
+
+            $skipModes = @('DATASTORE_MODE','DATABASE_TYPE_UNSPECIFIED')
+            if ($skipModes -contains $dbType) {
+                $collEnumSkipped  = $true
+                $collEnumSkipNote = ("CollectionEnumSkipped=UnsupportedMode({0})" -f $dbType)
+                Write-Log -Level INFO -Message ("[DB][Firestore] Project={0} Database={1} skipping listCollectionIds (mode={2} does not support Firestore document enumeration)." -f $ProjectId,$databaseId,$dbType)
+            } else {
+                # FIRESTORE_NATIVE — attempt collection listing; catch HTTP 400 which indicates
+                # MongoDB compatibility mode or another unsupported internal configuration.
+                try {
+                    $databaseIdEsc = [uri]::EscapeDataString($databaseId)
+                    $listCollUri = "https://firestore.googleapis.com/v1/projects/$ProjectId/databases/$databaseIdEsc/documents:listCollectionIds"
+                    $listCollBody = @{ pageSize = 300 }
+                    $listCollToken = $null
+                    $collPageCount = 0
+                    do {
+                        if ($listCollToken) { $listCollBody['pageToken'] = $listCollToken }
+                        $listCollResp = Invoke-GcpApi -Uri $listCollUri -Method POST -Body $listCollBody
+                        foreach ($cid in @((Get-OptionalPropertyValue -Object $listCollResp -Name 'collectionIds' -Default @()))) {
+                            $collectionIds.Add([string]$cid) | Out-Null
+                        }
+                        $listCollToken = [string](Get-OptionalPropertyValue -Object $listCollResp -Name 'nextPageToken')
+                        $collPageCount++
+                        if ($collPageCount -ge 4) {
+                            Write-Log -Level WARN -Message ("[DB][Firestore] Project={0} Database={1} collection list capped at {2} pages ({3} collections so far)." -f $ProjectId,$databaseId,$collPageCount,$collectionIds.Count)
+                            break
+                        }
+                    } while ($listCollToken)
+                } catch {
+                    $httpStatus = $null
+                    try { $httpStatus = [int]$_.Exception.Response.StatusCode } catch {}
+                    if ($httpStatus -eq 400) {
+                        $collEnumSkipped  = $true
+                        $collEnumSkipNote = 'CollectionEnumSkipped=MongoDBCompatibilityOrUnsupportedConfig'
+                        Write-Log -Level WARN -Message ("[DB][Firestore] Project={0} Database={1} listCollectionIds returned 400 - database is likely in MongoDB compatibility mode or uses an unsupported internal configuration; collection enumeration skipped." -f $ProjectId,$databaseId)
+                    } else {
+                        Write-Log -Level WARN -Message ("[DB][Firestore] Project={0} Database={1} listCollectionIds failed: {2}" -f $ProjectId,$databaseId,$_.Exception.Message)
+                    }
+                }
+            }
+
+            # Aggregate document counts across all root collections for this database
+            # $collSize is database-level storage (same for all collections — compute once)
+            $collSize = Get-SizeFacetsFromBytes -Bytes $storageBytes -Scale 6
+            $totalDocCount = [decimal]0
+            foreach ($cid in $collectionIds) {
+                $ck = ("{0}|{1}" -f $databaseId,$cid)
+                $docCount = if ($firestoreDocCountMap.ContainsKey($ck)) { $firestoreDocCountMap[$ck] } else { [decimal]0 }
+                $totalDocCount += $docCount
+
+                $firestoreCollectionRows.Add([PSCustomObject]@{
+                    Project          = $ProjectId
+                    DatabaseId       = $databaseId
+                    DatabaseLocation = $locationId
+                    CollectionPath   = $cid
+                    DocumentCount    = (Format-WholeNumber -Value $docCount)
+                    StorageSizeMB    = $collSize.MB
+                    StorageSizeGB    = $collSize.GB
+                    StorageSizeTB    = $collSize.TB
+                }) | Out-Null
+            }
+
+            $totalDocText      = if ($totalDocCount -gt 0) { Format-WholeNumber -Value $totalDocCount } else { '0' }
+            $collectionCountText = if ($collEnumSkipped) { '' } else { Format-WholeNumber -Value $collectionIds.Count }
+
+            $extraParts = New-Object System.Collections.Generic.List[string]
+            $extraParts.Add('MonitoringMetric=firestore.googleapis.com/document/storage/size') | Out-Null
+            if ($collEnumSkipNote) { $extraParts.Add($collEnumSkipNote) | Out-Null }
+            $fsExtra = [string]::Join(';', $extraParts.ToArray())
+
+            $rows.Add([PSCustomObject]@{
+                Type          = 'FirestoreDatabase'
+                Project       = $ProjectId
+                Name          = $databaseId
+                Region        = $locationId
+                Zone          = ''
+                Engine        = 'Firestore'
+                TierOrCapacity= $dbType
+                StorageType   = ''
+                NodeCount     = $totalDocText
+                TableCount    = $collectionCountText
+                State         = $dbState
+                StorageMB     = $fsSize.MB
+                StorageGB     = $fsSize.GB
+                StorageTB     = $fsSize.TB
+                StoragePB     = $fsSize.PB
+                Extra         = $fsExtra
+                Error         = ''
+            }) | Out-Null
+        }
+    } catch {
+        Write-Log -Level WARN -Message ("[DB][Firestore] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    return [PSCustomObject]@{
+        DbRows               = $rows.ToArray()
+        FirestoreCollectionRows = $firestoreCollectionRows.ToArray()
+    }
 }
 
 function Get-GkePvCapacityMapMonitoring {
@@ -2888,12 +3055,15 @@ if ($selected.ContainsKey('FILESHARE')) {
     Initialize-CsvFile -Path $csvPaths.Fileshare -Columns $fileshareColumns
 }
 
-$dbWorkloadTypes = @('CloudSQL','SpannerInstance','BigtableInstance','BigQueryDataset','AlloyDBCluster')
+$dbWorkloadTypes = @('CloudSQL','SpannerInstance','BigtableInstance','BigQueryDataset','AlloyDBCluster','FirestoreDatabase')
+$firestoreCollectionColumns = @('Project','DatabaseId','DatabaseLocation','CollectionPath','DocumentCount','StorageSizeMB','StorageSizeGB','StorageSizeTB')
 $dbWorkloadDetailFiles = @{}
 $dbWorkloadStats = @{}
 if ($selected.ContainsKey('DB')) {
     $csvPaths.Db = Join-Path $outDir ("gcp_database_inventory_" + $dateStr + ".csv")
     Initialize-CsvFile -Path $csvPaths.Db -Columns $dbColumns
+    $csvPaths.FirestoreCollections = Join-Path $outDir ("gcp_firestore_collections_" + $dateStr + ".csv")
+    Initialize-CsvFile -Path $csvPaths.FirestoreCollections -Columns $firestoreCollectionColumns
     foreach ($w in $dbWorkloadTypes) {
         $tmp = Join-Path $outDir ("tmp_" + $w.ToLowerInvariant() + "_" + $dateStr + ".csv")
         Initialize-CsvFile -Path $tmp -Columns $dbColumns
@@ -3168,6 +3338,17 @@ if ($workerPoolEnabled) {
                 }
             }
 
+            # Merge Firestore collections CSV from this worker
+            if ($csvPaths.ContainsKey('FirestoreCollections')) {
+                $fsCollFile = Get-LatestFileByPattern -Directory $workerOutDir -Pattern 'gcp_firestore_collections_*.csv'
+                $fsCollWorkerRows = if ($fsCollFile) { @(Get-CsvDetailRowsFromMixedFile -Path $fsCollFile -Columns $firestoreCollectionColumns) } else { @() }
+                if ($null -eq $fsCollWorkerRows) { $fsCollWorkerRows = @() }
+                $fsCollWorkerRows = @($fsCollWorkerRows)
+                if ($fsCollWorkerRows.Count -gt 0) {
+                    Append-CsvRows -Path $csvPaths.FirestoreCollections -Rows $fsCollWorkerRows -Columns $firestoreCollectionColumns -Context ("WorkerMerge|FirestoreCollections|W{0}" -f $workerId)
+                }
+            }
+
             Write-Log -Level INFO -Message ("[WorkerPool][Consolidate] Worker={0} DB={1}" -f $workerId,$dRows.Count)
         }
 
@@ -3327,8 +3508,13 @@ for ($projIndex = 0; $projIndex -lt $targetProjects.Count; $projIndex++) {
     if ($selected.ContainsKey('DB')) {
         Update-RunProgress -CompletedProjects $completedBefore -CurrentProjectNumber $currentProjectNumber -TotalProjects $targetProjects.Count -Project $proj -Stage 'Database'
         try {
-            $dRows = @(Get-ProjectDatabaseInventoryApi -ProjectId $proj)
+            $dbResult = Get-ProjectDatabaseInventoryApi -ProjectId $proj
+            $dRows = @($dbResult.DbRows)
+            $fsCollRows = @($dbResult.FirestoreCollectionRows)
             Append-CsvRows -Path $csvPaths.Db -Rows $dRows -Columns $dbColumns -Context ("Database|{0}" -f $proj)
+            if ($fsCollRows.Count -gt 0) {
+                Append-CsvRows -Path $csvPaths.FirestoreCollections -Rows $fsCollRows -Columns $firestoreCollectionColumns -Context ("FirestoreCollections|{0}" -f $proj)
+            }
 
             foreach ($wg in @($dRows | Group-Object Type)) {
                 $wType = [string]$wg.Name
@@ -3366,7 +3552,7 @@ for ($projIndex = 0; $projIndex -lt $targetProjects.Count; $projIndex++) {
                 }
             }
 
-            Write-Log -Level INFO -Message ("[DB] Project={0} Count={1}" -f $proj,$dRows.Count)
+            Write-Log -Level INFO -Message ("[DB] Project={0} Count={1} FirestoreCollections={2}" -f $proj,$dRows.Count,$fsCollRows.Count)
         } catch {
             Write-Log -Level WARN -Message ("[DB] Project={0} failed: {1}" -f $proj,$_.Exception.Message)
         }
@@ -3621,7 +3807,7 @@ if ($selected.ContainsKey('DB')) {
         Add-ContentSafe -Path $csvPaths.Db -Value ("{0},{1},{2},{3},{4},{5}" -f $region,$rCount,(Round-Decimal -Value $rMb -Scale 6),$rDbSize.GB,$rDbSize.TB,$rDbSize.PB)
     }
 
-    $dbFailedRows = @(Get-FailedProjectsFromErrors -Errors $dbErrors -AllProjects $targetProjects -Workload 'Database' -Components @('CloudSQL','Spanner','Bigtable','BigQuery','AlloyDB') -GroupByComponent)
+    $dbFailedRows = @(Get-FailedProjectsFromErrors -Errors $dbErrors -AllProjects $targetProjects -Workload 'Database' -Components @('CloudSQL','Spanner','Bigtable','BigQuery','AlloyDB','Firestore') -GroupByComponent)
     Append-FailedProjectsSection -Path $csvPaths.Db -FailedRows $dbFailedRows -NoneMessage 'No database workload failures detected'
     Write-Log -Level INFO -Message ("Database CSV written: {0}" -f (Split-Path $csvPaths.Db -Leaf))
 
@@ -3631,6 +3817,26 @@ if ($selected.ContainsKey('DB')) {
         Write-DbWorkloadCsvWithSummary -Path $wCsv -WorkloadType $w -DetailCsvPath $dbWorkloadDetailFiles[$w] -WorkloadStats $dbWorkloadStats[$w] -AllProjects $targetProjects -DbErrors $dbErrors
         Remove-Item -Path $dbWorkloadDetailFiles[$w] -Force -ErrorAction SilentlyContinue
         Write-Log -Level INFO -Message ("DB workload CSV written: {0}" -f (Split-Path $wCsv -Leaf))
+    }
+
+    # Firestore collections CSV summary section
+    if ($csvPaths.ContainsKey('FirestoreCollections') -and (Test-Path $csvPaths.FirestoreCollections)) {
+        $fsTotalDbs   = [int](($dbWorkloadStats['FirestoreDatabase']).RowCount)
+        $fsTotalColls = [decimal]0
+        $fsTotalDocs  = [decimal]0
+        $fsTotalGB    = Convert-ToDecimal ($dbWorkloadStats['FirestoreDatabase']).TotalGb
+        try {
+            $allCollRows = @(Import-Csv -Path $csvPaths.FirestoreCollections -ErrorAction Stop)
+            $fsTotalColls = @($allCollRows).Count
+            foreach ($cr in $allCollRows) {
+                $fsTotalDocs += Convert-ToDecimal $cr.DocumentCount
+            }
+        } catch {}
+        $fsTotalSize = Get-SizeFacetsFromGB -GB $fsTotalGB -Scale 6
+        Add-ContentSafe -Path $csvPaths.FirestoreCollections -Value ''
+        Add-ContentSafe -Path $csvPaths.FirestoreCollections -Value '### Firestore Collections Summary ###'
+        Add-ContentSafe -Path $csvPaths.FirestoreCollections -Value ("TotalDatabases,{0},TotalRootCollections,{1},TotalDocuments,{2},TotalStorageSizeGB,{3},TotalStorageSizeTB,{4}" -f $fsTotalDbs,$fsTotalColls,(Format-WholeNumber -Value $fsTotalDocs),$fsTotalSize.GB,$fsTotalSize.TB)
+        Write-Log -Level INFO -Message ("Firestore collections CSV written: {0} (Databases={1} Collections={2})" -f (Split-Path $csvPaths.FirestoreCollections -Leaf),$fsTotalDbs,$fsTotalColls)
     }
 }
 
