@@ -3,7 +3,7 @@
     Azure Cloud Sizing Script - Comprehensive inventory and sizing analysis
 .DESCRIPTION  
     Inventories Azure Virtual Machines, Storage Accounts, File Shares, NetApp File Volumes, SQL Databases/Managed Instances, MySQL Servers, PostgreSQL Servers, CosmosDB Accounts, and Azure Kubernetes Service (AKS) clusters across all or specified subscriptions.
-    Calculates disk sizes for VMs, storage capacity utilization for Storage Accounts, capacity metrics for File Shares, usage metrics for NetApp File Volumes, database storage metrics for SQL, MySQL, PostgreSQL, and CosmosDB resources, and persistent volume information for AKS clusters.
+    Calculates disk sizes for VMs with SQL Server identification, storage capacity utilization for Storage Accounts, capacity metrics for File Shares, usage metrics for NetApp File Volumes, database storage metrics for SQL, MySQL, PostgreSQL, and CosmosDB resources, and persistent volume information for AKS clusters.
     Generates detailed CSV reports with comprehensive sizing information in multiple units (GB, TB, TiB).
     Includes hierarchical progress tracking and comprehensive logging.
     Outputs timestamped CSV files and creates a ZIP archive of all results.
@@ -96,6 +96,7 @@
     - Az.MySql (for MySQL servers)
     - Az.PostgreSql (for PostgreSQL servers)
     - Az.Aks (for AKS clusters)
+    - Az.SqlVirtualMachine (for SQL Server VM identification)
     
     Script must be run by a user with appropriate Azure permissions to read VMs, Storage Accounts, File Shares, NetApp Volumes, SQL resources, CosmosDB accounts, MySQL servers, PostgreSQL servers, and AKS clusters
     VM disk sizing includes both OS disks and data disks with error handling for inaccessible disks
@@ -180,7 +181,7 @@
        Download from: https://github.com/PowerShell/PowerShell/releases
 
     2. Install required Azure PowerShell modules:
-       Install-Module Az.Accounts,Az.Compute,Az.Storage,Az.Monitor,Az.Resources,Az.NetAppFiles,Az.CosmosDB,Az.Sql,Az.MySql,Az.PostgreSql,Az.Aks -Force
+       Install-Module Az.Accounts,Az.Compute,Az.Storage,Az.Monitor,Az.Resources,Az.NetAppFiles,Az.CosmosDB,Az.Sql,Az.MySql,Az.PostgreSql,Az.Aks,Az.SqlVirtualMachine -Force
 
     3. For AKS functionality - Install kubectl:
        Windows: choco install kubernetes-cli  OR  winget install Kubernetes.kubectl
@@ -568,7 +569,7 @@ if ($BlobLimit -gt 0) { Write-Host "  BlobLimit: $BlobLimit" -ForegroundColor Gr
   
 # Define module requirements for each resource type
 $ResourceTypeModules = @{
-    VM = @('Az.Accounts', 'Az.Compute')
+    VM = @('Az.Accounts', 'Az.Compute', 'Az.SqlVirtualMachine')
     STORAGE = @('Az.Accounts', 'Az.Storage', 'Az.Monitor')
     FILESHARE = @('Az.Accounts', 'Az.Storage')
     NETAPP = @('Az.Accounts', 'Az.NetAppFiles', 'Az.Monitor', 'Az.Resources')
@@ -579,7 +580,7 @@ $ResourceTypeModules = @{
 
 # Load modules  
 $modules = @(  
-    'Az.Accounts','Az.Compute','Az.Storage','Az.Monitor','Az.Resources','Az.NetAppFiles','Az.CosmosDB','Az.Sql','Az.MySql','Az.PostgreSql','Az.Aks'  
+    'Az.Accounts','Az.Compute','Az.Storage','Az.Monitor','Az.Resources','Az.NetAppFiles','Az.CosmosDB','Az.Sql','Az.MySql','Az.PostgreSql','Az.Aks','Az.SqlVirtualMachine'  
 )  
 foreach ($m in $modules) {  
     try { Import-Module $m -ErrorAction Stop } catch { Write-Warning "Could not load $m" }  
@@ -725,17 +726,51 @@ foreach ($sub in $subs) {
                 }
                 
                 $VMs += [PSCustomObject]@{  
-                    Subscription   = $sub.Name  
-                    ResourceGroup  = $vm.ResourceGroupName  
-                    VMName         = $vm.Name  
-                    VMSize         = $vm.HardwareProfile.VmSize  
-                    OS             = $vm.StorageProfile.OsDisk.OsType  
-                    Region         = $vm.Location
-                    DiskCount      = $diskCount
-                    VMDiskSizeGB   = $totalDiskSizeGB  
+                    Subscription     = $sub.Name  
+                    ResourceGroup    = $vm.ResourceGroupName  
+                    VMName           = $vm.Name  
+                    VMSize           = $vm.HardwareProfile.VmSize  
+                    OS               = $vm.StorageProfile.OsDisk.OsType  
+                    Region           = $vm.Location
+                    DiskCount        = $diskCount
+                    VMDiskSizeGiB    = $totalDiskSizeGB
+                    VMDiskSizeTiB    = [math]::Round($totalDiskSizeGB / 1024, 4)
+                    VMDiskSizeGB     = [math]::Round($totalDiskSizeGB * 1.073741824, 3)
+                    VMDiskSizeTB     = [math]::Round($totalDiskSizeGB * 0.001073741824, 4)
+                    HasMSSQL         = "No"
                 }  
             }
             }
+            
+            # Get a list of all VMs that have MSSQL in them
+            try {
+                Write-Host "Identifying SQL Server VMs in subscription $($sub.Name)" -ForegroundColor Green
+                $sqlVMs = Get-AzSqlVM -ErrorAction SilentlyContinue
+                if ($sqlVMs) {
+                    foreach ($sqlVM in $sqlVMs) {
+                        # Find the matching VM in our collection and update HasMSSQL flag
+                        # Check VM name, subscription, region, AND resource group for accurate matching
+                        $matchingVM = $VMs | Where-Object { 
+                            $_.VMName -eq $sqlVM.Name -and 
+                            $_.Subscription -eq $sub.Name -and
+                            $_.Region -eq $sqlVM.Location -and
+                            $_.ResourceGroup -eq $sqlVM.ResourceGroupName
+                        }
+                        if ($matchingVM) {
+                            $matchingVM.HasMSSQL = "Yes"
+                            Write-Verbose "Updated VM $($sqlVM.Name) in RG $($sqlVM.ResourceGroupName) HasMSSQL flag to Yes"
+                        } else {
+                            Write-Warning "SQL VM $($sqlVM.Name) in RG $($sqlVM.ResourceGroupName) found but not in VM inventory"
+                        }
+                    }
+                    Write-Host "Found $($sqlVMs.Count) SQL Server VMs in subscription $($sub.Name)" -ForegroundColor Green
+                } else {
+                    Write-Host "No SQL Server VMs found in subscription $($sub.Name)" -ForegroundColor Yellow
+                }
+            } catch {
+                Write-Warning "Error identifying SQL Server VMs in subscription $($sub.Name): $_"
+            }
+            
             Write-Progress -Id 2 -Activity "Processing Virtual Machines" -Completed
         } catch {
             Write-Warning "Error getting VMs: $_"
@@ -1064,13 +1099,16 @@ foreach ($sub in $subs) {
                         $sqlMIObj.Add("Region", $sqlMI.Location)
                         $sqlMIObj.Add("vCores", $sqlMI.VCores)
                         $sqlMIObj.Add("StorageSizeGB", $sqlMI.StorageSizeInGB)
-                        # StorageUsedGB is decimal (SI). StorageUsedTiB is binary (IEC) computed directly from MB.
+                        # StorageUsed metrics: MB (source), GiB/TiB (binary), GB/TB (decimal)
                         $sqlMIObj.Add("StorageUsedMB", $storageUsedMB)
-                        $sqlMIObj.Add("StorageUsedGB", $storageUsedGB)
+                        $sqlMIObj.Add("StorageUsedGiB", [math]::Round($storageUsedMB / 1024, 3))
                         $sqlMIObj.Add("StorageUsedTiB", $storageUsedTiBBinary)
+                        $sqlMIObj.Add("StorageUsedGB", $storageUsedGB)
                         $sqlMIObj.Add("StorageUsedTB", [math]::Round($storageUsedGB / 1000, 4))
-                        $sqlMIObj.Add("StorageAllocatedGB", $storageAllocatedGB)
+                        # StorageAllocated metrics: GiB/TiB (binary), GB/TB (decimal)
+                        $sqlMIObj.Add("StorageAllocatedGiB", [math]::Round($storageAllocatedGB * 1.073741824, 3))
                         $sqlMIObj.Add("StorageAllocatedTiB", $storageAllocatedTiBBinary)
+                        $sqlMIObj.Add("StorageAllocatedGB", $storageAllocatedGB)
                         $sqlMIObj.Add("StorageAllocatedTB", [math]::Round($storageAllocatedGB / 1000, 4))
                         $sqlMIObj.Add("LicenseType", $sqlMI.LicenseType)
                         $sqlMIObj.Add("State", $sqlMI.State)
@@ -1163,14 +1201,18 @@ foreach ($sub in $subs) {
                     $sqlServerIdx++
                     Write-Progress -Id 8 -ParentId 1 -Activity "Processing SQL Servers" -Status "Server $sqlServerIdx of $($sqlServers.Count) - $($sqlServer.ServerName)" -PercentComplete ([math]::Round(($sqlServerIdx / $sqlServers.Count) * 100,1))
                     try {
-                        $sqlDBs = Get-AzSqlDatabase -ServerName $sqlServer.ServerName -ResourceGroupName $sqlServer.ResourceGroupName -ErrorAction Stop
+                        $sqlDBs = Get-AzSqlDatabase -ServerName $sqlServer.ServerName -ResourceGroupName $sqlServer.ResourceGroupName -ErrorAction Stop | Where-Object {
+                            $_.Edition -ne "DataWarehouse" -and   # Exclude DW
+                            $_.SkuName -notmatch "^DW" -and       # Exclude DW Gen1/Gen2
+                            $_.SkuName -notmatch "Synapse"        # Exclude Synapse SKUs
+                        }
                     } catch {
                         Write-Warning "Could not enumerate databases for SQL server $($sqlServer.ServerName): $($_.Exception.Message)"
                         continue
                     }
 
                     foreach ($sqlDB in $sqlDBs) {
-                        # Skip system DBs
+                        # Skip system DBs and Data Warehouse databases (already filtered above)
                         if ($sqlDB.SkuName -eq 'System') { continue }
 
                         $sqlObj = [ordered]@{}
@@ -1181,7 +1223,9 @@ foreach ($sub in $subs) {
                         $sqlObj.Add("Edition", $sqlDB.Edition)
                         $sqlObj.Add("InstanceType", $sqlDB.SkuName)
                         $sqlObj.Add("MaxSizeGiB", [math]::Round(($sqlDB.MaxSizeBytes / 1073741824), 0))
+                        $sqlObj.Add("MaxSizeTiB", [math]::Round(($sqlDB.MaxSizeBytes / 1099511627776), 4))
                         $sqlObj.Add("MaxSizeGB", [math]::Round(($sqlDB.MaxSizeBytes / 1000000000), 3))
+                        $sqlObj.Add("MaxSizeTB", [math]::Round(($sqlDB.MaxSizeBytes / 1000000000000), 4))
                         $sqlObj.Add("Region", $sqlDB.Location)
                         $sqlObj.Add("DatabaseId", $sqlDB.DatabaseId)
                         $sqlObj.Add("Status", $sqlDB.Status)
@@ -1220,8 +1264,28 @@ foreach ($sub in $subs) {
 
                         $sqlObj.Add("Allocated_Bytes", $allocatedBytes)
                         $sqlObj.Add("Utilized_Bytes", $usedBytes)
-                        if ($allocatedBytes) { $sqlObj.Add("Allocated_GB", [math]::Round($allocatedBytes / 1000000000, 3)) } else { $sqlObj.Add("Allocated_GB", $null) }
-                        if ($usedBytes) { $sqlObj.Add("Utilized_GB", [math]::Round($usedBytes / 1000000000, 3)) } else { $sqlObj.Add("Utilized_GB", $null) }
+                        if ($allocatedBytes) { 
+                            $sqlObj.Add("Allocated_GiB", [math]::Round($allocatedBytes / 1073741824, 3))
+                            $sqlObj.Add("Allocated_TiB", [math]::Round($allocatedBytes / 1099511627776, 4))
+                            $sqlObj.Add("Allocated_GB", [math]::Round($allocatedBytes / 1000000000, 3))
+                            $sqlObj.Add("Allocated_TB", [math]::Round($allocatedBytes / 1000000000000, 4))
+                        } else { 
+                            $sqlObj.Add("Allocated_GiB", $null)
+                            $sqlObj.Add("Allocated_TiB", $null) 
+                            $sqlObj.Add("Allocated_GB", $null)
+                            $sqlObj.Add("Allocated_TB", $null)
+                        }
+                        if ($usedBytes) { 
+                            $sqlObj.Add("Utilized_GiB", [math]::Round($usedBytes / 1073741824, 3))
+                            $sqlObj.Add("Utilized_TiB", [math]::Round($usedBytes / 1099511627776, 4))
+                            $sqlObj.Add("Utilized_GB", [math]::Round($usedBytes / 1000000000, 3))
+                            $sqlObj.Add("Utilized_TB", [math]::Round($usedBytes / 1000000000000, 4))
+                        } else { 
+                            $sqlObj.Add("Utilized_GiB", $null)
+                            $sqlObj.Add("Utilized_TiB", $null)
+                            $sqlObj.Add("Utilized_GB", $null) 
+                            $sqlObj.Add("Utilized_TB", $null)
+                        }
 
                         # Compute percent used. Prefer allocated metric; if missing, fall back to MaxSizeBytes from the DB resource
                         $percentUsed = $null
@@ -1317,15 +1381,24 @@ foreach ($sub in $subs) {
                                     $storageGB = $mysqlServer.StorageSizeGB
                                     $storageMB = [math]::Round($storageGB * 1024, 2)
                                     $mysqlObj.Add("StorageMB", $storageMB)
+                                    $mysqlObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $mysqlObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
                                     $mysqlObj.Add("StorageGB", $storageGB)
+                                    $mysqlObj.Add("StorageTB", [math]::Round($storageGB / 1000, 4))
                                 } elseif ($mysqlServer.StorageInMb) {
                                     $storageMB = $mysqlServer.StorageInMb
                                     $storageGB = [math]::Round($storageMB / 1024, 2)
                                     $mysqlObj.Add("StorageMB", $storageMB)
-                                    $mysqlObj.Add("StorageGB", $storageGB)
+                                    $mysqlObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $mysqlObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
+                                    $mysqlObj.Add("StorageGB", [math]::Round($storageMB * 1.048576, 2))
+                                    $mysqlObj.Add("StorageTB", [math]::Round($storageMB * 0.001048576, 4))
                                 } else {
                                     $mysqlObj.Add("StorageMB", $null)
+                                    $mysqlObj.Add("StorageGiB", $null)
+                                    $mysqlObj.Add("StorageTiB", $null)
                                     $mysqlObj.Add("StorageGB", $null)
+                                    $mysqlObj.Add("StorageTB", $null)
                                 }
                             } elseif ($mysqlServer.ServerType -eq "Single") {
                                 # Single servers have StorageProfile.StorageMb structure
@@ -1333,16 +1406,25 @@ foreach ($sub in $subs) {
                                     $storageMB = $mysqlServer.StorageProfile.StorageMb
                                     $storageGB = [math]::Round($storageMB / 1024, 2)
                                     $mysqlObj.Add("StorageMB", $storageMB)
-                                    $mysqlObj.Add("StorageGB", $storageGB)
+                                    $mysqlObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $mysqlObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
+                                    $mysqlObj.Add("StorageGB", [math]::Round($storageMB * 1.048576, 2))
+                                    $mysqlObj.Add("StorageTB", [math]::Round($storageMB * 0.001048576, 4))
                                 } elseif ($mysqlServer.StorageSizeGB) {
                                     # Fallback to direct StorageGB if StorageProfile is not available
                                     $storageGB = $mysqlServer.StorageSizeGB
                                     $storageMB = [math]::Round($storageGB * 1024, 2)
                                     $mysqlObj.Add("StorageMB", $storageMB)
+                                    $mysqlObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $mysqlObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
                                     $mysqlObj.Add("StorageGB", $storageGB)
+                                    $mysqlObj.Add("StorageTB", [math]::Round($storageGB / 1000, 4))
                                 } else {
                                     $mysqlObj.Add("StorageMB", $null)
+                                    $mysqlObj.Add("StorageGiB", $null)
+                                    $mysqlObj.Add("StorageTiB", $null)
                                     $mysqlObj.Add("StorageGB", $null)
+                                    $mysqlObj.Add("StorageTB", $null)
                                 }
                             } else {
                                 # Unknown server type - try common properties
@@ -1350,10 +1432,16 @@ foreach ($sub in $subs) {
                                     $storageGB = $mysqlServer.StorageGB
                                     $storageMB = [math]::Round($storageGB * 1024, 2)
                                     $mysqlObj.Add("StorageMB", $storageMB)
+                                    $mysqlObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $mysqlObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
                                     $mysqlObj.Add("StorageGB", $storageGB)
+                                    $mysqlObj.Add("StorageTB", [math]::Round($storageGB / 1000, 4))
                                 } else {
                                     $mysqlObj.Add("StorageMB", $null)
+                                    $mysqlObj.Add("StorageGiB", $null)
+                                    $mysqlObj.Add("StorageTiB", $null)
                                     $mysqlObj.Add("StorageGB", $null)
+                                    $mysqlObj.Add("StorageTB", $null)
                                 }
                             }
                             
@@ -1364,19 +1452,31 @@ foreach ($sub in $subs) {
                             try {
                                 $storageUsedMetric = (Get-AzMetric -WarningAction SilentlyContinue -ResourceId $id -MetricName storage_used -AggregationType Maximum -StartTime (Get-Date).AddHours(-1)).Data.Maximum | Select-Object -Last 1
                                 if ($storageUsedMetric) {
-                                    $storageUsedMB = [math]::Round($storageUsedMetric / (1024 * 1024), 2)  # Convert bytes to MB
-                                    $storageUsedGB = [math]::Round($storageUsedMetric / (1024 * 1024 * 1024), 4)  # Convert bytes to GB
+                                    $storageUsedMB = [math]::Round($storageUsedMetric / (1024 * 1024), 2)  # Convert bytes to MiB
+                                    $storageUsedGiB = [math]::Round($storageUsedMetric / 1073741824, 4)  # Convert bytes to GiB
+                                    $storageUsedTiB = [math]::Round($storageUsedMetric / 1099511627776, 4)  # Convert bytes to TiB
+                                    $storageUsedGB = [math]::Round($storageUsedMetric / 1000000000, 4)  # Convert bytes to GB
+                                    $storageUsedTB = [math]::Round($storageUsedMetric / 1000000000000, 4)  # Convert bytes to TB
                                 } else {
                                     $storageUsedMB = $null
+                                    $storageUsedGiB = $null
+                                    $storageUsedTiB = $null
                                     $storageUsedGB = $null
+                                    $storageUsedTB = $null
                                 }
                                 $mysqlObj.Add("StorageUsedBytes", $storageUsedMetric)
                                 $mysqlObj.Add("StorageUsedMB", $storageUsedMB)
+                                $mysqlObj.Add("StorageUsedGiB", $storageUsedGiB)
+                                $mysqlObj.Add("StorageUsedTiB", $storageUsedTiB)
                                 $mysqlObj.Add("StorageUsedGB", $storageUsedGB)
+                                $mysqlObj.Add("StorageUsedTB", $storageUsedTB)
                             } catch {
                                 $mysqlObj.Add("StorageUsedBytes", $null)
                                 $mysqlObj.Add("StorageUsedMB", $null)
+                                $mysqlObj.Add("StorageUsedGiB", $null)
+                                $mysqlObj.Add("StorageUsedTiB", $null)
                                 $mysqlObj.Add("StorageUsedGB", $null)
+                                $mysqlObj.Add("StorageUsedTB", $null)
                             }
                             
                             # Storage Percent
@@ -1476,15 +1576,24 @@ foreach ($sub in $subs) {
                                     $storageGB = $postgresServer.StorageSizeGB
                                     $storageMB = $storageGB * 1024
                                     $postgresObj.Add("StorageMB", $storageMB)
+                                    $postgresObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $postgresObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
                                     $postgresObj.Add("StorageGB", $storageGB)
+                                    $postgresObj.Add("StorageTB", [math]::Round($storageGB / 1000, 4))
                                 } elseif ($postgresServer.StorageInMb) {
                                     $storageMB = $postgresServer.StorageInMb
                                     $storageGB = [math]::Round($storageMB / 1024, 2)
                                     $postgresObj.Add("StorageMB", $storageMB)
-                                    $postgresObj.Add("StorageGB", $storageGB)
+                                    $postgresObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $postgresObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
+                                    $postgresObj.Add("StorageGB", [math]::Round($storageMB * 1.048576, 2))
+                                    $postgresObj.Add("StorageTB", [math]::Round($storageMB * 0.001048576, 4))
                                 } else {
                                     $postgresObj.Add("StorageMB", $null)
+                                    $postgresObj.Add("StorageGiB", $null)
+                                    $postgresObj.Add("StorageTiB", $null)
                                     $postgresObj.Add("StorageGB", $null)
+                                    $postgresObj.Add("StorageTB", $null)
                                 }
                             } elseif ($postgresServer.ServerType -eq "Single") {
                                 # Single servers typically have StorageInMb property
@@ -1492,14 +1601,23 @@ foreach ($sub in $subs) {
                                     $storageMB = $postgresServer.StorageInMb
                                     $storageGB = [math]::Round($storageMB / 1024, 2)
                                     $postgresObj.Add("StorageMB", $storageMB)
-                                    $postgresObj.Add("StorageGB", $storageGB)
+                                    $postgresObj.Add("StorageGiB", [math]::Round($storageMB / 1024, 2))
+                                    $postgresObj.Add("StorageTiB", [math]::Round($storageMB / 1048576, 4))
+                                    $postgresObj.Add("StorageGB", [math]::Round($storageMB * 1.048576, 2))
+                                    $postgresObj.Add("StorageTB", [math]::Round($storageMB * 0.001048576, 4))
                                 } else {
                                     $postgresObj.Add("StorageMB", $null)
+                                    $postgresObj.Add("StorageGiB", $null)
+                                    $postgresObj.Add("StorageTiB", $null)
                                     $postgresObj.Add("StorageGB", $null)
+                                    $postgresObj.Add("StorageTB", $null)
                                 }
                             } else {
                                 $postgresObj.Add("StorageMB", $null)
+                                $postgresObj.Add("StorageGiB", $null)
+                                $postgresObj.Add("StorageTiB", $null)
                                 $postgresObj.Add("StorageGB", $null)
+                                $postgresObj.Add("StorageTB", $null)
                             }
                             
                             # Get metrics for storage usage
@@ -1508,10 +1626,34 @@ foreach ($sub in $subs) {
                             # Storage Used
                             try {
                                 $storageUsedMetric = (Get-AzMetric -WarningAction SilentlyContinue -ResourceId $id -MetricName storage_used -AggregationType Maximum -StartTime (Get-Date).AddHours(-1)).Data.Maximum | Select-Object -Last 1
-                                $storageUsedGB = if ($storageUsedMetric -ne $null) { [math]::Round($storageUsedMetric / 1000000000, 4) } else { $null }
+                                if ($storageUsedMetric -ne $null) {
+                                    $storageUsedBytes = $storageUsedMetric
+                                    $storageUsedMiB = [math]::Round($storageUsedBytes / 1048576, 4)
+                                    $storageUsedGiB = [math]::Round($storageUsedBytes / 1073741824, 4)
+                                    $storageUsedTiB = [math]::Round($storageUsedBytes / 1099511627776, 4)
+                                    $storageUsedGB = [math]::Round($storageUsedBytes / 1000000000, 4)
+                                    $storageUsedTB = [math]::Round($storageUsedBytes / 1000000000000, 4)
+                                } else {
+                                    $storageUsedBytes = $null
+                                    $storageUsedMiB = $null
+                                    $storageUsedGiB = $null
+                                    $storageUsedTiB = $null
+                                    $storageUsedGB = $null
+                                    $storageUsedTB = $null
+                                }
+                                $postgresObj.Add("StorageUsedBytes", $storageUsedBytes)
+                                $postgresObj.Add("StorageUsedMiB", $storageUsedMiB)
+                                $postgresObj.Add("StorageUsedGiB", $storageUsedGiB)
+                                $postgresObj.Add("StorageUsedTiB", $storageUsedTiB)
                                 $postgresObj.Add("StorageUsedGB", $storageUsedGB)
+                                $postgresObj.Add("StorageUsedTB", $storageUsedTB)
                             } catch {
+                                $postgresObj.Add("StorageUsedBytes", $null)
+                                $postgresObj.Add("StorageUsedMiB", $null)
+                                $postgresObj.Add("StorageUsedGiB", $null)
+                                $postgresObj.Add("StorageUsedTiB", $null)
                                 $postgresObj.Add("StorageUsedGB", $null)
+                                $postgresObj.Add("StorageUsedTB", $null)
                             }
                             
                             # Storage Percent
