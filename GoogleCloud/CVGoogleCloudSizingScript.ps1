@@ -11,8 +11,9 @@
 
 .PARAMETER Types
     Optional. Restrict inventory to specific resource types.
-    Valid values: VM, Storage, Fileshare, DB, GKE
-    Accepts comma-separated or array input.
+    Valid values: VM, Storage, Fileshare, DB, GKE, CloudConfig
+    CloudConfig produces the Cloud Config billable details/summary CSVs.
+    Accepts comma-separated or array input. If omitted, all types are collected.
 
 .PARAMETER Projects
     Optional. Target specific projects by ID/name. If omitted, script discovers
@@ -49,6 +50,7 @@
 .OUTPUTS
     Creates timestamped inventory files under output directory, including:
     - gcp_inventory_summary_*.csv
+    - gcp_cloud_config_billable_*.csv (Cloud Config Billable Summary & Details, when CloudConfig is selected)
     - gcp_inventory_errors_*.csv
     - resource-specific CSV files for selected workloads
     - gcp_sizing_script_output_*.log
@@ -63,6 +65,9 @@
 
 .EXAMPLE
     .\CVGoogleCloudSizingScript_api.ps1 -ServiceAccount "C:\keys\gcp-sa.json" -ProjectsFile .\projects.txt -SkipProjectsFile .\skip-projects.txt -Types DB,Fileshare
+
+.EXAMPLE
+    .\CVGoogleCloudSizingScript.ps1 -ServiceAccount "C:\keys\gcp-sa.json" -Types CloudConfig
 #>
 
 param(
@@ -188,6 +193,7 @@ $resourceTypeMap = @{
     'FILESHARE' = 'FILESHARE'
     'DB' = 'DB'
     'GKE' = 'GKE'
+    'CLOUDCONFIG' = 'CLOUDCONFIG'
 }
 if ($Types) {
     $selected = @{}
@@ -379,7 +385,7 @@ function Get-CsvDetailRowsFromMixedFile {
                 $first = $parsed[0]
                 $out = [ordered]@{}
                 foreach ($col in $Columns) {
-                    $out[$col] = [string](Get-OptionalPropertyValue -Object $first -Name $col -Default '')
+                    $out[$col] = ConvertFrom-ExcelTextValue -Value ([string](Get-OptionalPropertyValue -Object $first -Name $col -Default ''))
                 }
                 $rows.Add([PSCustomObject]$out) | Out-Null
             }
@@ -394,6 +400,7 @@ function Get-CsvDetailRowsFromMixedFile {
 
     return $rows.ToArray()
 }
+
 
 # -------------------------
 # Decimal helpers
@@ -493,13 +500,27 @@ function Convert-ToInvariantString {
 }
 
 function Convert-RowToCsvLine {
-    param([Parameter(Mandatory)]$Row,[Parameter(Mandatory)][string[]]$Columns)
+    param(
+        [Parameter(Mandatory)]$Row,
+        [Parameter(Mandatory)][string[]]$Columns,
+        [string[]]$TextColumns = @()
+    )
     $vals = foreach ($c in $Columns) {
         $v = $Row.$c
         if ($null -eq $v) { '' }
-        else { ((Convert-ToInvariantString -Value $v) -replace '"','') -replace '[\r\n]',' ' -replace ',', ';' }
+        else {
+            $s = ((Convert-ToInvariantString -Value $v) -replace '"','') -replace '[\r\n]',' ' -replace ',', ';'
+            # Excel renders long digit-only values in scientific notation (and drops digits past 15); emit as a text formula.
+            if ($TextColumns -contains $c -and $s -match '^\d{12,}$') { '"=""{0}"""' -f $s } else { $s }
+        }
     }
     return ($vals -join ',')
+}
+
+function ConvertFrom-ExcelTextValue {
+    param([string]$Value)
+    if ($Value -match '^="(.*)"$') { return $Matches[1] }
+    return $Value
 }
 
 function Test-IsRetryableFileIoError {
@@ -597,7 +618,8 @@ function Add-ContentSafe {
 function Write-PlainCsv {
     param(
         [Parameter(Mandatory)]$Data,
-        [Parameter(Mandatory)][string]$Path
+        [Parameter(Mandatory)][string]$Path,
+        [string[]]$TextColumns = @()
     )
     $rows = @($Data)
     if ($rows.Count -eq 0) { return }
@@ -626,7 +648,7 @@ function Write-PlainCsv {
     }
     try {
         foreach ($r in $rows) {
-            $sw.WriteLine((Convert-RowToCsvLine -Row $r -Columns $cols))
+            $sw.WriteLine((Convert-RowToCsvLine -Row $r -Columns $cols -TextColumns $TextColumns))
         }
         $sw.Flush()
     } finally {
@@ -691,7 +713,8 @@ function Append-CsvRows {
         [Parameter(Mandatory)]$Rows,
         [Parameter(Mandatory)][string[]]$Columns,
         [int]$FlushThreshold = 0,
-        [string]$Context = ''
+        [string]$Context = '',
+        [string[]]$TextColumns = @()
     )
 
     $arr = @($Rows)
@@ -725,7 +748,7 @@ function Append-CsvRows {
         if (-not $script:CsvFlushedRowsByFile.ContainsKey($fileKey)) { $script:CsvFlushedRowsByFile[$fileKey] = 0 }
 
         foreach ($r in $arr) {
-            $sw.WriteLine((Convert-RowToCsvLine -Row $r -Columns $Columns))
+            $sw.WriteLine((Convert-RowToCsvLine -Row $r -Columns $Columns -TextColumns $TextColumns))
             $chunkCount++
 
             if ($chunkCount -ge $threshold) {
@@ -1208,6 +1231,7 @@ function Get-InventoryErrorRecordsFromLog {
                 'FS' { $workload = 'Fileshare' }
                 'DB' { $workload = 'Database' }
                 'GKE' { $workload = 'GKECluster' }
+                'BILLABLE' { $workload = 'CloudConfigBillable' }
                 default { $workload = $tag1 }
             }
 
@@ -1260,6 +1284,7 @@ function Get-InventoryErrorRecordsFromLog {
 
     return $rows.ToArray()
 }
+
 
 function Get-ErrorPriorityRank {
     param([string]$Category)
@@ -1362,6 +1387,7 @@ function Get-FailedProjectsFromErrors {
 
     return $rows.ToArray()
 }
+
 
 function Append-FailedProjectsSection {
     param(
@@ -2101,6 +2127,7 @@ function Get-ProjectStorageInventoryApi {
     return $rows.ToArray()
 }
 
+
 function Get-ProjectFileShareInventoryApi {
     param([Parameter(Mandatory)][string]$ProjectId)
 
@@ -2510,8 +2537,9 @@ function Get-ProjectDatabaseInventoryApi {
                 $diskGb = Convert-ToDecimal (Get-OptionalPropertyValue -Object $settings -Name 'dataDiskSizeGb')
                 $sqlSize = Get-SizeFacetsFromGB -GB $diskGb -Scale 6
                 $storageType = [string](Get-OptionalPropertyValue -Object $settings -Name 'dataDiskType')
-                $pubIps = @($i.ipAddresses | Where-Object { $_.type -eq 'PRIMARY' } | ForEach-Object { $_.ipAddress })
-                $privIps = @($i.ipAddresses | Where-Object { $_.type -eq 'PRIVATE' } | ForEach-Object { $_.ipAddress })
+                $ipList = @(Get-OptionalPropertyValue -Object $i -Name 'ipAddresses' -Default @())
+                $pubIps = @($ipList | Where-Object { (Get-OptionalPropertyValue -Object $_ -Name 'type') -eq 'PRIMARY' } | ForEach-Object { Get-OptionalPropertyValue -Object $_ -Name 'ipAddress' -Default '' })
+                $privIps = @($ipList | Where-Object { (Get-OptionalPropertyValue -Object $_ -Name 'type') -eq 'PRIVATE' } | ForEach-Object { Get-OptionalPropertyValue -Object $_ -Name 'ipAddress' -Default '' })
                 $rows.Add([PSCustomObject]@{
                     Type='CloudSQL'
                     Project=$ProjectId
@@ -2593,7 +2621,7 @@ function Get-ProjectDatabaseInventoryApi {
         $btBase = "https://bigtableadmin.googleapis.com/v2/projects/$ProjectId/instances"
         $btToken = $null
         do {
-            $uri = if ($btToken) { "$btBase&pageToken=$([uri]::EscapeDataString($btToken))" } else { $btBase }
+            $uri = if ($btToken) { "$btBase?pageToken=$([uri]::EscapeDataString($btToken))" } else { $btBase }
             $btResp = Invoke-GcpApi -Uri $uri
             foreach ($inst in @((Get-OptionalPropertyValue -Object $btResp -Name 'instances' -Default @()))) {
                 $instFullName = [string](Get-OptionalPropertyValue -Object $inst -Name 'name')
@@ -2611,7 +2639,7 @@ function Get-ProjectDatabaseInventoryApi {
                     $clusterBase = "https://bigtableadmin.googleapis.com/v2/projects/$ProjectId/instances/$instNameEsc/clusters"
                     $clusterToken = $null
                     do {
-                        $clusterUri = if ($clusterToken) { "$clusterBase&pageToken=$([uri]::EscapeDataString($clusterToken))" } else { $clusterBase }
+                        $clusterUri = if ($clusterToken) { "$clusterBase?pageToken=$([uri]::EscapeDataString($clusterToken))" } else { $clusterBase }
                         $clusterResp = Invoke-GcpApi -Uri $clusterUri
                         foreach ($cluster in @((Get-OptionalPropertyValue -Object $clusterResp -Name 'clusters' -Default @()))) {
                             $clusterCount++
@@ -2781,21 +2809,15 @@ function Get-ProjectDatabaseInventoryApi {
             $locationId = [string](Get-OptionalPropertyValue -Object $db -Name 'locationId')
             $dbType     = [string](Get-OptionalPropertyValue -Object $db -Name 'type')
             $dbState    = [string](Get-OptionalPropertyValue -Object $db -Name 'state')
-
             $storageBytes = if ($firestoreStorageMap.ContainsKey($databaseId)) { $firestoreStorageMap[$databaseId] } else { [decimal]0 }
             $fsSize = Get-SizeFacetsFromBytes -Bytes $storageBytes -Scale 6
 
-            # listCollectionIds is only supported for FIRESTORE_NATIVE mode.
-            # DATASTORE_MODE uses the Datastore API (no Firestore document model).
-            # MongoDB-compatible databases (may appear as FIRESTORE_NATIVE but use MongoDB wire protocol)
-            # reject the Firestore listCollectionIds endpoint with HTTP 400.
-            $collectionIds    = New-Object System.Collections.Generic.List[string]
-            $collEnumSkipped  = $false
+            $collectionIds = New-Object System.Collections.Generic.List[string]
+            $collEnumSkipped = $false
             $collEnumSkipNote = ''
-
             $skipModes = @('DATASTORE_MODE','DATABASE_TYPE_UNSPECIFIED')
             if ($skipModes -contains $dbType) {
-                $collEnumSkipped  = $true
+                $collEnumSkipped = $true
                 $collEnumSkipNote = ("CollectionEnumSkipped=UnsupportedMode({0})" -f $dbType)
                 Write-Log -Level INFO -Message ("[DB][Firestore] Project={0} Database={1} skipping listCollectionIds (mode={2} does not support Firestore document enumeration)." -f $ProjectId,$databaseId,$dbType)
             } else {
@@ -2824,7 +2846,7 @@ function Get-ProjectDatabaseInventoryApi {
                     $httpStatus = $null
                     try { $httpStatus = [int]$_.Exception.Response.StatusCode } catch {}
                     if ($httpStatus -eq 400) {
-                        $collEnumSkipped  = $true
+                        $collEnumSkipped = $true
                         $collEnumSkipNote = 'CollectionEnumSkipped=MongoDBCompatibilityOrUnsupportedConfig'
                         Write-Log -Level WARN -Message ("[DB][Firestore] Project={0} Database={1} listCollectionIds returned 400 - database is likely in MongoDB compatibility mode or uses an unsupported internal configuration; collection enumeration skipped." -f $ProjectId,$databaseId)
                     } else {
@@ -2833,53 +2855,49 @@ function Get-ProjectDatabaseInventoryApi {
                 }
             }
 
-            # Aggregate document counts across all root collections for this database
-            # $collSize is database-level storage (same for all collections — compute once)
             $collSize = Get-SizeFacetsFromBytes -Bytes $storageBytes -Scale 6
             $totalDocCount = [decimal]0
             foreach ($cid in $collectionIds) {
                 $ck = ("{0}|{1}" -f $databaseId,$cid)
                 $docCount = if ($firestoreDocCountMap.ContainsKey($ck)) { $firestoreDocCountMap[$ck] } else { [decimal]0 }
                 $totalDocCount += $docCount
-
                 $firestoreCollectionRows.Add([PSCustomObject]@{
-                    Project          = $ProjectId
-                    DatabaseId       = $databaseId
+                    Project = $ProjectId
+                    DatabaseId = $databaseId
                     DatabaseLocation = $locationId
-                    CollectionPath   = $cid
-                    DocumentCount    = (Format-WholeNumber -Value $docCount)
-                    StorageSizeMB    = $collSize.MB
-                    StorageSizeGB    = $collSize.GB
-                    StorageSizeTB    = $collSize.TB
+                    CollectionPath = $cid
+                    DocumentCount = (Format-WholeNumber -Value $docCount)
+                    StorageSizeMB = $collSize.MB
+                    StorageSizeGB = $collSize.GB
+                    StorageSizeTB = $collSize.TB
                 }) | Out-Null
             }
 
-            $totalDocText      = if ($totalDocCount -gt 0) { Format-WholeNumber -Value $totalDocCount } else { '0' }
+            $totalDocText = if ($totalDocCount -gt 0) { Format-WholeNumber -Value $totalDocCount } else { '0' }
             $collectionCountText = if ($collEnumSkipped) { '' } else { Format-WholeNumber -Value $collectionIds.Count }
-
             $extraParts = New-Object System.Collections.Generic.List[string]
             $extraParts.Add('MonitoringMetric=firestore.googleapis.com/document/storage/size') | Out-Null
             if ($collEnumSkipNote) { $extraParts.Add($collEnumSkipNote) | Out-Null }
-            $fsExtra = [string]::Join(';', $extraParts.ToArray())
+            $fsExtra = [string]::Join(';',$extraParts.ToArray())
 
             $rows.Add([PSCustomObject]@{
-                Type          = 'FirestoreDatabase'
-                Project       = $ProjectId
-                Name          = $databaseId
-                Region        = $locationId
-                Zone          = ''
-                Engine        = 'Firestore'
-                TierOrCapacity= $dbType
-                StorageType   = ''
-                NodeCount     = $totalDocText
-                TableCount    = $collectionCountText
-                State         = $dbState
-                StorageMB     = $fsSize.MB
-                StorageGB     = $fsSize.GB
-                StorageTB     = $fsSize.TB
-                StoragePB     = $fsSize.PB
-                Extra         = $fsExtra
-                Error         = ''
+                Type = 'FirestoreDatabase'
+                Project = $ProjectId
+                Name = $databaseId
+                Region = $locationId
+                Zone = ''
+                Engine = 'Firestore'
+                TierOrCapacity = $dbType
+                StorageType = ''
+                NodeCount = $totalDocText
+                TableCount = $collectionCountText
+                State = $dbState
+                StorageMB = $fsSize.MB
+                StorageGB = $fsSize.GB
+                StorageTB = $fsSize.TB
+                StoragePB = $fsSize.PB
+                Extra = $fsExtra
+                Error = ''
             }) | Out-Null
         }
     } catch {
@@ -2887,10 +2905,11 @@ function Get-ProjectDatabaseInventoryApi {
     }
 
     return [PSCustomObject]@{
-        DbRows               = $rows.ToArray()
+        DbRows = $rows.ToArray()
         FirestoreCollectionRows = $firestoreCollectionRows.ToArray()
     }
 }
+
 
 function Get-GkePvCapacityMapMonitoring {
     param([Parameter(Mandatory)][string]$ProjectId)
@@ -2994,6 +3013,389 @@ function Get-ProjectGkeInventoryApi {
 }
 
 # -------------------------
+# Cloud Config Billable Inventory (API)
+# -------------------------
+$script:ProjectOrganizationCache = @{}
+
+function Get-ProjectOrganizationId {
+    param([Parameter(Mandatory)][string]$ProjectId)
+
+    if ($script:ProjectOrganizationCache.ContainsKey($ProjectId)) {
+        return [string]$script:ProjectOrganizationCache[$ProjectId]
+    }
+
+    $orgId = 'No Organization'
+    try {
+        $uri = "https://cloudresourcemanager.googleapis.com/v1/projects/$([uri]::EscapeDataString($ProjectId)):getAncestry"
+        $resp = Invoke-GcpApi -Uri $uri -Method 'POST' -Body @{}
+        $ancestors = @((Get-OptionalPropertyValue -Object $resp -Name 'ancestor' -Default @()))
+        foreach ($anc in $ancestors) {
+            $resId = Get-OptionalPropertyValue -Object $anc -Name 'resourceId'
+            if ($resId -and [string](Get-OptionalPropertyValue -Object $resId -Name 'type') -eq 'organization') {
+                $idVal = [string](Get-OptionalPropertyValue -Object $resId -Name 'id')
+                if ($idVal) {
+                    $orgId = $idVal
+                    break
+                }
+            }
+        }
+    } catch {
+        $orgId = 'Unknown'
+        Write-Log -Level WARN -Message ("[Billable][Organization] Project={0} ancestry lookup failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    $script:ProjectOrganizationCache[$ProjectId] = $orgId
+    return $orgId
+}
+
+function Add-BillableDetailRow {
+    param(
+        [Parameter(Mandatory)]$Rows,
+        [Parameter(Mandatory)]$SeenSet,
+        [Parameter(Mandatory)][string]$Organization,
+        [Parameter(Mandatory)][string]$ProjectId,
+        [Parameter(Mandatory)][string]$ResourceType,
+        [string]$Region,
+        [string]$ResourceName,
+        [string]$ResourceID
+    )
+
+    $idVal = if ([string]::IsNullOrWhiteSpace($ResourceID)) { $ResourceName } else { $ResourceID }
+    if ([string]::IsNullOrWhiteSpace($idVal)) { return }
+    $nameVal = if ([string]::IsNullOrWhiteSpace($ResourceName)) { $idVal } else { $ResourceName }
+    $regionVal = if ([string]::IsNullOrWhiteSpace($Region)) { 'Global' } else { $Region }
+
+    $key = "{0}|{1}|{2}|{3}|{4}" -f $Organization,$ProjectId,$ResourceType,$regionVal,$idVal
+    if ($SeenSet.Add($key)) {
+        $Rows.Add([PSCustomObject][ordered]@{
+            Organization = $Organization
+            Project = $ProjectId
+            ResourceType = $ResourceType
+            Region = $regionVal
+            ResourceName = $nameVal
+            ResourceID = $idVal
+        }) | Out-Null
+    }
+}
+
+function Get-ForwardingRuleLbType {
+    param([Parameter(Mandatory)]$Rule)
+
+    $target = [string](Get-OptionalPropertyValue -Object $Rule -Name 'target' -Default '')
+    if ($target -match 'targetHttpProxies/|targetHttpsProxies/|targetGrpcProxies/') {
+        return 'HTTP LB'
+    }
+
+    $protocol = ([string](Get-OptionalPropertyValue -Object $Rule -Name 'IPProtocol' -Default '')).ToUpperInvariant()
+    if ($protocol -eq 'UDP') {
+        return 'UDP LB'
+    }
+    if ($protocol -eq 'TCP' -or $protocol -eq 'L3_DEFAULT' -or $target -match 'targetTcpProxies/|targetSslProxies/|targetPools/') {
+        return 'TCP LB'
+    }
+
+    return $null
+}
+
+function Get-ProjectCloudConfigBillableInventoryApi {
+    param(
+        [Parameter(Mandatory)][string]$ProjectId,
+        [Parameter(Mandatory)][string]$Organization,
+        $ExistingDbRows = $null
+    )
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $hasExistingDb = ($null -ne $ExistingDbRows)
+
+    # 1. AlloyDB
+    if ($hasExistingDb) {
+        foreach ($d in @($ExistingDbRows | Where-Object { $_.Type -eq 'AlloyDBCluster' })) {
+            Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'AlloyDB' -Region ([string]$d.Region) -ResourceName ([string]$d.Name) -ResourceID ([string]$d.Name)
+        }
+    } else {
+        try {
+            $alBase = "https://alloydb.googleapis.com/v1/projects/$ProjectId/locations/-/clusters?pageSize=1000"
+            $alToken = $null
+            do {
+                $uri = if ($alToken) { "$alBase&pageToken=$([uri]::EscapeDataString($alToken))" } else { $alBase }
+                $alResp = Invoke-GcpApi -Uri $uri
+                foreach ($c in @((Get-OptionalPropertyValue -Object $alResp -Name 'clusters' -Default @()))) {
+                    $fullName = [string](Get-OptionalPropertyValue -Object $c -Name 'name')
+                    $clusterName = ($fullName -split '/')[-1]
+                    $alRegion = ''
+                    if ($fullName -match 'locations/([^/]+)/') { $alRegion = $Matches[1] }
+                    $uid = [string](Get-OptionalPropertyValue -Object $c -Name 'uid')
+                    $resId = if ($uid) { $uid } elseif ($fullName) { $fullName } else { $clusterName }
+                    Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'AlloyDB' -Region $alRegion -ResourceName $clusterName -ResourceID $resId
+                }
+                $alToken = [string](Get-OptionalPropertyValue -Object $alResp -Name 'nextPageToken')
+            } while ($alToken)
+        } catch {
+            Write-Log -Level WARN -Message ("[Billable][AlloyDB] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+        }
+    }
+
+    # 2. Bigtable Instance
+    if ($hasExistingDb) {
+        foreach ($d in @($ExistingDbRows | Where-Object { $_.Type -eq 'BigtableInstance' })) {
+            Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Bigtable Instance' -Region ([string]$d.Region) -ResourceName ([string]$d.Name) -ResourceID ([string]$d.Name)
+        }
+    } else {
+        try {
+            $btBase = "https://bigtableadmin.googleapis.com/v2/projects/$ProjectId/instances"
+            $btToken = $null
+            do {
+                $uri = if ($btToken) { "$btBase?pageToken=$([uri]::EscapeDataString($btToken))" } else { $btBase }
+                $btResp = Invoke-GcpApi -Uri $uri
+                foreach ($inst in @((Get-OptionalPropertyValue -Object $btResp -Name 'instances' -Default @()))) {
+                    $instFullName = [string](Get-OptionalPropertyValue -Object $inst -Name 'name')
+                    $instName = if ($instFullName) { ($instFullName -split '/')[-1] } else { '' }
+                    if (-not $instName) { continue }
+                    $regionSet = @{}
+                    try {
+                        $clusterBase = "https://bigtableadmin.googleapis.com/v2/projects/$ProjectId/instances/$([uri]::EscapeDataString($instName))/clusters"
+                        $clusterToken = $null
+                        do {
+                            $clusterUri = if ($clusterToken) { "$clusterBase?pageToken=$([uri]::EscapeDataString($clusterToken))" } else { $clusterBase }
+                            $clusterResp = Invoke-GcpApi -Uri $clusterUri
+                            foreach ($cluster in @((Get-OptionalPropertyValue -Object $clusterResp -Name 'clusters' -Default @()))) {
+                                $loc = [string](Get-OptionalPropertyValue -Object $cluster -Name 'location')
+                                if ($loc -match 'locations/([^/]+)$') { $loc = [string]$Matches[1] }
+                                if ($loc) {
+                                    if ($loc -match '^[a-z]+-[a-z0-9]+[0-9]+-[a-z]$') {
+                                        $regionSet[$loc.Substring(0,$loc.LastIndexOf('-'))] = $true
+                                    } else {
+                                        $regionSet[$loc] = $true
+                                    }
+                                }
+                            }
+                            $clusterToken = [string](Get-OptionalPropertyValue -Object $clusterResp -Name 'nextPageToken')
+                        } while ($clusterToken)
+                    } catch {
+                        Write-Log -Level WARN -Message ("[Billable][Bigtable] Project={0} cluster lookup failed for {1}: {2}" -f $ProjectId,$instName,$_.Exception.Message)
+                    }
+                    $regionText = if ($regionSet.Count -gt 0) { [string]::Join('|',@($regionSet.Keys | Sort-Object)) } else { 'Global' }
+                    Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Bigtable Instance' -Region $regionText -ResourceName $instName -ResourceID $instFullName
+                }
+                $btToken = [string](Get-OptionalPropertyValue -Object $btResp -Name 'nextPageToken')
+            } while ($btToken)
+        } catch {
+            Write-Log -Level WARN -Message ("[Billable][Bigtable] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+        }
+    }
+
+    # 3. Cloud SQL Instance
+    if ($hasExistingDb) {
+        foreach ($d in @($ExistingDbRows | Where-Object { $_.Type -eq 'CloudSQL' })) {
+            Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Cloud SQL Instance' -Region ([string]$d.Region) -ResourceName ([string]$d.Name) -ResourceID ([string]$d.Name)
+        }
+    } else {
+        try {
+            $sqlBase = "https://sqladmin.googleapis.com/sql/v1beta4/projects/$ProjectId/instances?maxResults=500"
+            $sqlToken = $null
+            do {
+                $sqlUri = if ($sqlToken) { "$sqlBase&pageToken=$([uri]::EscapeDataString($sqlToken))" } else { $sqlBase }
+                $sqlResp = Invoke-GcpApi -Uri $sqlUri
+                foreach ($i in @((Get-OptionalPropertyValue -Object $sqlResp -Name 'items' -Default @()))) {
+                    $sqlName = [string](Get-OptionalPropertyValue -Object $i -Name 'name')
+                    $sqlRegion = [string](Get-OptionalPropertyValue -Object $i -Name 'region')
+                    $sqlSelf = [string](Get-OptionalPropertyValue -Object $i -Name 'selfLink')
+                    $resId = if ($sqlSelf) { $sqlSelf } else { $sqlName }
+                    Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Cloud SQL Instance' -Region $sqlRegion -ResourceName $sqlName -ResourceID $resId
+                }
+                $sqlToken = [string](Get-OptionalPropertyValue -Object $sqlResp -Name 'nextPageToken')
+            } while ($sqlToken)
+        } catch {
+            Write-Log -Level WARN -Message ("[Billable][CloudSQL] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+        }
+    }
+
+    # 4. Firestore
+    try {
+        $fsUri = "https://firestore.googleapis.com/v1/projects/$ProjectId/databases"
+        $fsResp = Invoke-GcpApi -Uri $fsUri
+        foreach ($db in @((Get-OptionalPropertyValue -Object $fsResp -Name 'databases' -Default @()))) {
+            $fullName = [string](Get-OptionalPropertyValue -Object $db -Name 'name')
+            $dbName = if ($fullName) { ($fullName -split '/')[-1] } else { '' }
+            $uid = [string](Get-OptionalPropertyValue -Object $db -Name 'uid')
+            $locId = [string](Get-OptionalPropertyValue -Object $db -Name 'locationId')
+            $resId = if ($uid) { $uid } elseif ($fullName) { $fullName } else { $dbName }
+            Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Firestore' -Region $locId -ResourceName $dbName -ResourceID $resId
+        }
+    } catch {
+        Write-Log -Level WARN -Message ("[Billable][Firestore] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    # 5. Memorystore for Redis
+    try {
+        $redisBase = "https://redis.googleapis.com/v1/projects/$ProjectId/locations/-/instances?pageSize=1000"
+        $redisToken = $null
+        do {
+            $uri = if ($redisToken) { "$redisBase&pageToken=$([uri]::EscapeDataString($redisToken))" } else { $redisBase }
+            $redisResp = Invoke-GcpApi -Uri $uri
+            foreach ($r in @((Get-OptionalPropertyValue -Object $redisResp -Name 'instances' -Default @()))) {
+                $fullName = [string](Get-OptionalPropertyValue -Object $r -Name 'name')
+                $instName = if ($fullName) { ($fullName -split '/')[-1] } else { '' }
+                $loc = [string](Get-OptionalPropertyValue -Object $r -Name 'locationId')
+                if (-not $loc -and $fullName -match 'locations/([^/]+)/') { $loc = $Matches[1] }
+                if ($loc -match '^[a-z]+-[a-z0-9]+[0-9]+-[a-z]$') {
+                    $loc = $loc.Substring(0,$loc.LastIndexOf('-'))
+                }
+                Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Memorystore for Redis' -Region $loc -ResourceName $instName -ResourceID $fullName
+            }
+            $redisToken = [string](Get-OptionalPropertyValue -Object $redisResp -Name 'nextPageToken')
+        } while ($redisToken)
+    } catch {
+        Write-Log -Level WARN -Message ("[Billable][Redis] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    # 6. HTTP LB, UDP LB, TCP LB (via aggregated forwardingRules)
+    try {
+        $frBase = "https://compute.googleapis.com/compute/v1/projects/$ProjectId/aggregated/forwardingRules?maxResults=500"
+        $frToken = $null
+        do {
+            $uri = if ($frToken) { "$frBase&pageToken=$([uri]::EscapeDataString($frToken))" } else { $frBase }
+            $frResp = Invoke-GcpApi -Uri $uri
+            $items = Get-OptionalPropertyValue -Object $frResp -Name 'items'
+            if ($items) {
+                foreach ($prop in $items.PSObject.Properties) {
+                    $bucket = $prop.Value
+                    $rules = Get-OptionalPropertyValue -Object $bucket -Name 'forwardingRules' -Default @()
+                    foreach ($rule in @($rules)) {
+                        $lbType = Get-ForwardingRuleLbType -Rule $rule
+                        if (-not $lbType) { continue }
+                        $ruleName = [string](Get-OptionalPropertyValue -Object $rule -Name 'name')
+                        $ruleId = [string](Get-OptionalPropertyValue -Object $rule -Name 'id')
+                        if (-not $ruleId) { $ruleId = [string](Get-OptionalPropertyValue -Object $rule -Name 'selfLink') }
+                        $regionUrl = [string](Get-OptionalPropertyValue -Object $rule -Name 'region')
+                        $ruleRegion = if ($regionUrl) { ($regionUrl -split '/')[-1] } else { 'Global' }
+                        Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType $lbType -Region $ruleRegion -ResourceName $ruleName -ResourceID $ruleId
+                    }
+                }
+            }
+            $frToken = [string](Get-OptionalPropertyValue -Object $frResp -Name 'nextPageToken')
+        } while ($frToken)
+    } catch {
+        Write-Log -Level WARN -Message ("[Billable][LoadBalancer] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    # 7. Address (Addresstype external)
+    try {
+        $addrBase = "https://compute.googleapis.com/compute/v1/projects/$ProjectId/aggregated/addresses?maxResults=500"
+        $addrToken = $null
+        do {
+            $uri = if ($addrToken) { "$addrBase&pageToken=$([uri]::EscapeDataString($addrToken))" } else { $addrBase }
+            $addrResp = Invoke-GcpApi -Uri $uri
+            $items = Get-OptionalPropertyValue -Object $addrResp -Name 'items'
+            if ($items) {
+                foreach ($prop in $items.PSObject.Properties) {
+                    $bucket = $prop.Value
+                    $addrs = Get-OptionalPropertyValue -Object $bucket -Name 'addresses' -Default @()
+                    foreach ($addr in @($addrs)) {
+                        $addrType = ([string](Get-OptionalPropertyValue -Object $addr -Name 'addressType' -Default '')).ToUpperInvariant()
+                        if ($addrType -ne 'EXTERNAL') { continue }
+                        $addrName = [string](Get-OptionalPropertyValue -Object $addr -Name 'name')
+                        $addrId = [string](Get-OptionalPropertyValue -Object $addr -Name 'id')
+                        if (-not $addrId) { $addrId = [string](Get-OptionalPropertyValue -Object $addr -Name 'address') }
+                        $regionUrl = [string](Get-OptionalPropertyValue -Object $addr -Name 'region')
+                        $addrRegion = if ($regionUrl) { ($regionUrl -split '/')[-1] } else { 'Global' }
+                        Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'Address (Addresstype external)' -Region $addrRegion -ResourceName $addrName -ResourceID $addrId
+                    }
+                }
+            }
+            $addrToken = [string](Get-OptionalPropertyValue -Object $addrResp -Name 'nextPageToken')
+        } while ($addrToken)
+    } catch {
+        Write-Log -Level WARN -Message ("[Billable][ExternalAddress] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    # 8. VPC
+    try {
+        $vpcBase = "https://compute.googleapis.com/compute/v1/projects/$ProjectId/global/networks?maxResults=500"
+        $vpcToken = $null
+        do {
+            $uri = if ($vpcToken) { "$vpcBase&pageToken=$([uri]::EscapeDataString($vpcToken))" } else { $vpcBase }
+            $vpcResp = Invoke-GcpApi -Uri $uri
+            foreach ($net in @((Get-OptionalPropertyValue -Object $vpcResp -Name 'items' -Default @()))) {
+                $vpcName = [string](Get-OptionalPropertyValue -Object $net -Name 'name')
+                $vpcId = [string](Get-OptionalPropertyValue -Object $net -Name 'id')
+                if (-not $vpcId) { $vpcId = [string](Get-OptionalPropertyValue -Object $net -Name 'selfLink') }
+                Add-BillableDetailRow -Rows $rows -SeenSet $seen -Organization $Organization -ProjectId $ProjectId -ResourceType 'VPC' -Region 'Global' -ResourceName $vpcName -ResourceID $vpcId
+            }
+            $vpcToken = [string](Get-OptionalPropertyValue -Object $vpcResp -Name 'nextPageToken')
+        } while ($vpcToken)
+    } catch {
+        Write-Log -Level WARN -Message ("[Billable][VPC] Project={0} failed: {1}" -f $ProjectId,$_.Exception.Message)
+    }
+
+    return $rows.ToArray()
+}
+
+function Write-CloudConfigBillableCsv {
+    param(
+        [Parameter(Mandatory)]$DetailRows,
+        [Parameter(Mandatory)][string]$OutputCsvPath,
+        [Parameter(Mandatory)]$BillableErrors,
+        [Parameter(Mandatory)][string[]]$AllProjects
+    )
+
+    $details = @($DetailRows)
+    $detailCols = @('Organization','Project','ResourceType','Region','ResourceName','ResourceID')
+    Initialize-CsvFile -Path $OutputCsvPath -Columns $detailCols
+    if ($details.Count -gt 0) {
+        Append-CsvRows -Path $OutputCsvPath -Rows $details -Columns $detailCols -Context 'CloudConfigBillableDetails' -TextColumns @('Organization','ResourceID')
+    }
+
+    Add-ContentSafe -Path $OutputCsvPath -Value ''
+    Add-ContentSafe -Path $OutputCsvPath -Value '### Cloud Config Billable Summary ###'
+    Add-ContentSafe -Path $OutputCsvPath -Value 'Organization,Project,ResourceType,Region,Count'
+
+    if (@($BillableErrors).Count -gt 0) {
+        Add-ContentSafe -Path $OutputCsvPath -Value ',,INCOMPLETE - see execution log,,'
+    }
+
+    $allRegionRows = New-Object System.Collections.Generic.List[object]
+    foreach ($g in @($details | Group-Object Organization,Project,ResourceType | Sort-Object Name)) {
+        $first = $g.Group[0]
+        $allRegionRows.Add([PSCustomObject][ordered]@{
+            Organization = [string]$first.Organization
+            Project = [string]$first.Project
+            ResourceType = [string]$first.ResourceType
+            Region = 'All'
+            Count = $g.Count
+        }) | Out-Null
+    }
+
+    $regionalRows = New-Object System.Collections.Generic.List[object]
+    foreach ($g in @($details | Group-Object Organization,Project,ResourceType,Region | Sort-Object Name)) {
+        $first = $g.Group[0]
+        $regionalRows.Add([PSCustomObject][ordered]@{
+            Organization = [string]$first.Organization
+            Project = [string]$first.Project
+            ResourceType = [string]$first.ResourceType
+            Region = [string]$first.Region
+            Count = $g.Count
+        }) | Out-Null
+    }
+
+    $sumCols = @('Organization','Project','ResourceType','Region','Count')
+    Add-ContentSafe -Path $OutputCsvPath -Value ',,--- ALL REGIONS ---,,'
+    foreach ($r in $allRegionRows) {
+        Add-ContentSafe -Path $OutputCsvPath -Value (Convert-RowToCsvLine -Row $r -Columns $sumCols -TextColumns @('Organization'))
+    }
+
+    Add-ContentSafe -Path $OutputCsvPath -Value ',,,,'
+    Add-ContentSafe -Path $OutputCsvPath -Value ',,--- REGIONAL BREAKDOWN ---,,'
+    foreach ($r in $regionalRows) {
+        Add-ContentSafe -Path $OutputCsvPath -Value (Convert-RowToCsvLine -Row $r -Columns $sumCols -TextColumns @('Organization'))
+    }
+
+    $failedRows = @(Get-FailedProjectsFromErrors -Errors $BillableErrors -AllProjects $AllProjects -Workload 'CloudConfigBillable' -GroupByComponent)
+    Append-FailedProjectsSection -Path $OutputCsvPath -FailedRows $failedRows -NoneMessage 'No Cloud Config billable failures detected'
+}
+
+# -------------------------
 # Main collection loop
 # -------------------------
 Write-Log -Level INFO -Message '=== GCP API Resource Inventory Started ==='
@@ -3076,6 +3478,10 @@ if ($selected.ContainsKey('GKE')) {
     $csvPaths.Gke = Join-Path $outDir ("gcp_gke_clusters_" + $dateStr + ".csv")
     Initialize-CsvFile -Path $csvPaths.Gke -Columns $gkeColumns
 }
+
+$billableDetailColumns = @('Organization','Project','ResourceType','Region','ResourceName','ResourceID')
+$csvPaths.BillableDetails = Join-Path $outDir ("tmp_cloud_config_billable_details_" + $dateStr + ".csv")
+Initialize-CsvFile -Path $csvPaths.BillableDetails -Columns $billableDetailColumns
 
 $stats = @{
     VM = @{
@@ -3338,18 +3744,17 @@ if ($workerPoolEnabled) {
                 }
             }
 
-            # Merge Firestore collections CSV from this worker
-            if ($csvPaths.ContainsKey('FirestoreCollections')) {
-                $fsCollFile = Get-LatestFileByPattern -Directory $workerOutDir -Pattern 'gcp_firestore_collections_*.csv'
-                $fsCollWorkerRows = if ($fsCollFile) { @(Get-CsvDetailRowsFromMixedFile -Path $fsCollFile -Columns $firestoreCollectionColumns) } else { @() }
-                if ($null -eq $fsCollWorkerRows) { $fsCollWorkerRows = @() }
-                $fsCollWorkerRows = @($fsCollWorkerRows)
-                if ($fsCollWorkerRows.Count -gt 0) {
-                    Append-CsvRows -Path $csvPaths.FirestoreCollections -Rows $fsCollWorkerRows -Columns $firestoreCollectionColumns -Context ("WorkerMerge|FirestoreCollections|W{0}" -f $workerId)
-                }
-            }
-
             Write-Log -Level INFO -Message ("[WorkerPool][Consolidate] Worker={0} DB={1}" -f $workerId,$dRows.Count)
+        }
+
+        if ($selected.ContainsKey('DB') -and $csvPaths.ContainsKey('FirestoreCollections')) {
+            $fsCollFile = Get-LatestFileByPattern -Directory $workerOutDir -Pattern 'gcp_firestore_collections_*.csv'
+            $fsCollWorkerRows = if ($fsCollFile) { @(Get-CsvDetailRowsFromMixedFile -Path $fsCollFile -Columns $firestoreCollectionColumns) } else { @() }
+            if ($null -eq $fsCollWorkerRows) { $fsCollWorkerRows = @() }
+            $fsCollWorkerRows = @($fsCollWorkerRows)
+            if ($fsCollWorkerRows.Count -gt 0) {
+                Append-CsvRows -Path $csvPaths.FirestoreCollections -Rows $fsCollWorkerRows -Columns $firestoreCollectionColumns -Context ("WorkerMerge|FirestoreCollections|W{0}" -f $workerId)
+            }
         }
 
         if ($selected.ContainsKey('GKE')) {
@@ -3376,6 +3781,18 @@ if ($workerPoolEnabled) {
             }
 
             Write-Log -Level INFO -Message ("[WorkerPool][Consolidate] Worker={0} GKE={1}" -f $workerId,$gRows.Count)
+        }
+
+        if ($selected.ContainsKey('CLOUDCONFIG')) {
+            # '_2*' (timestamp prefix) excludes gcp_cloud_config_billable_summary_*.csv
+            $billableFile = Get-LatestFileByPattern -Directory $workerOutDir -Pattern 'gcp_cloud_config_billable_2*.csv'
+            $billableRows = if ($billableFile) { @(Get-CsvDetailRowsFromMixedFile -Path $billableFile -Columns $billableDetailColumns) } else { @() }
+            if ($null -eq $billableRows) { $billableRows = @() }
+            $billableRows = @($billableRows)
+            if ($billableRows.Count -gt 0) {
+                Append-CsvRows -Path $csvPaths.BillableDetails -Rows $billableRows -Columns $billableDetailColumns -Context ("WorkerMerge|Billable|W{0}" -f $workerId)
+            }
+            Write-Log -Level INFO -Message ("[WorkerPool][Consolidate] Worker={0} Billable={1}" -f $workerId,$billableRows.Count)
         }
     }
 
@@ -3505,12 +3922,14 @@ for ($projIndex = 0; $projIndex -lt $targetProjects.Count; $projIndex++) {
         }
     }
 
+    $dbRowsForBillable = $null
     if ($selected.ContainsKey('DB')) {
         Update-RunProgress -CompletedProjects $completedBefore -CurrentProjectNumber $currentProjectNumber -TotalProjects $targetProjects.Count -Project $proj -Stage 'Database'
         try {
             $dbResult = Get-ProjectDatabaseInventoryApi -ProjectId $proj
             $dRows = @($dbResult.DbRows)
             $fsCollRows = @($dbResult.FirestoreCollectionRows)
+            $dbRowsForBillable = $dRows
             Append-CsvRows -Path $csvPaths.Db -Rows $dRows -Columns $dbColumns -Context ("Database|{0}" -f $proj)
             if ($fsCollRows.Count -gt 0) {
                 Append-CsvRows -Path $csvPaths.FirestoreCollections -Rows $fsCollRows -Columns $firestoreCollectionColumns -Context ("FirestoreCollections|{0}" -f $proj)
@@ -3582,6 +4001,20 @@ for ($projIndex = 0; $projIndex -lt $targetProjects.Count; $projIndex++) {
             Write-Log -Level INFO -Message ("[GKE] Project={0} Clusters={1}" -f $proj,$gRows.Count)
         } catch {
             Write-Log -Level WARN -Message ("[GKE] Project={0} failed: {1}" -f $proj,$_.Exception.Message)
+        }
+    }
+
+    if ($selected.ContainsKey('CLOUDCONFIG')) {
+        Update-RunProgress -CompletedProjects $completedBefore -CurrentProjectNumber $currentProjectNumber -TotalProjects $targetProjects.Count -Project $proj -Stage 'CloudConfigBillable'
+        try {
+            $orgId = Get-ProjectOrganizationId -ProjectId $proj
+            $billableRows = @(Get-ProjectCloudConfigBillableInventoryApi -ProjectId $proj -Organization $orgId -ExistingDbRows $dbRowsForBillable)
+            if ($billableRows.Count -gt 0) {
+                Append-CsvRows -Path $csvPaths.BillableDetails -Rows $billableRows -Columns $billableDetailColumns -Context ("Billable|{0}" -f $proj)
+            }
+            Write-Log -Level INFO -Message ("[Billable] Project={0} Organization={1} Resources={2}" -f $proj,$orgId,$billableRows.Count)
+        } catch {
+            Write-Log -Level WARN -Message ("[Billable] Project={0} failed: {1}" -f $proj,$_.Exception.Message)
         }
     }
 
@@ -3819,12 +4252,11 @@ if ($selected.ContainsKey('DB')) {
         Write-Log -Level INFO -Message ("DB workload CSV written: {0}" -f (Split-Path $wCsv -Leaf))
     }
 
-    # Firestore collections CSV summary section
     if ($csvPaths.ContainsKey('FirestoreCollections') -and (Test-Path $csvPaths.FirestoreCollections)) {
-        $fsTotalDbs   = [int](($dbWorkloadStats['FirestoreDatabase']).RowCount)
+        $fsTotalDbs = [int](($dbWorkloadStats['FirestoreDatabase']).RowCount)
         $fsTotalColls = [decimal]0
-        $fsTotalDocs  = [decimal]0
-        $fsTotalGB    = Convert-ToDecimal ($dbWorkloadStats['FirestoreDatabase']).TotalGb
+        $fsTotalDocs = [decimal]0
+        $fsTotalGB = Convert-ToDecimal ($dbWorkloadStats['FirestoreDatabase']).TotalGb
         try {
             $allCollRows = @(Import-Csv -Path $csvPaths.FirestoreCollections -ErrorAction Stop)
             $fsTotalColls = @($allCollRows).Count
@@ -3861,6 +4293,72 @@ if ($inventoryErrors.Count -gt 0) {
     $errCsv = Join-Path $outDir ("gcp_inventory_errors_" + $dateStr + ".csv")
     Write-PlainCsv -Data $inventoryErrors -Path $errCsv
     Write-Log -Level INFO -Message ("Inventory error CSV written: {0} (count={1})" -f (Split-Path $errCsv -Leaf),$inventoryErrors.Count)
+}
+
+$billableErrors = @($allErrorsForFinalize | Where-Object { $_.Workload -eq 'CloudConfigBillable' })
+$allBillableDetailRows = @()
+if (Test-Path -LiteralPath $csvPaths.BillableDetails) {
+    $rawBillable = @(Import-Csv -Path $csvPaths.BillableDetails)
+    $seenBillable = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $dedupBillable = New-Object System.Collections.Generic.List[object]
+    foreach ($br in $rawBillable) {
+        $k = "{0}|{1}|{2}|{3}|{4}" -f [string]$br.Organization,[string]$br.Project,[string]$br.ResourceType,[string]$br.Region,[string]$br.ResourceID
+        if ($seenBillable.Add($k)) {
+            $dedupBillable.Add($br) | Out-Null
+        }
+    }
+    $allBillableDetailRows = @($dedupBillable.ToArray())
+    Remove-Item -Path $csvPaths.BillableDetails -Force -ErrorAction SilentlyContinue
+}
+if ($selected.ContainsKey('CLOUDCONFIG')) {
+    $billableCsv = Join-Path $outDir ("gcp_cloud_config_billable_" + $dateStr + ".csv")
+    Write-CloudConfigBillableCsv -DetailRows $allBillableDetailRows -OutputCsvPath $billableCsv -BillableErrors $billableErrors -AllProjects $targetProjects
+    Write-Log -Level INFO -Message ("Cloud Config Billable Details CSV written: {0}" -f (Split-Path $billableCsv -Leaf))
+
+    $billableSummaryCsv = Join-Path $outDir ("gcp_cloud_config_billable_summary_" + $dateStr + ".csv")
+    $summaryData = New-Object System.Collections.Generic.List[object]
+    if ($billableErrors.Count -gt 0) {
+        $summaryData.Add([PSCustomObject][ordered]@{ Organization=''; Project=''; ResourceType='INCOMPLETE - see execution log'; Region=''; Count='' }) | Out-Null
+    }
+    $summaryData.Add([PSCustomObject][ordered]@{ Organization=''; Project=''; ResourceType='--- ALL REGIONS ---'; Region=''; Count='' }) | Out-Null
+    foreach ($g in @($allBillableDetailRows | Group-Object Organization,Project,ResourceType | Sort-Object Name)) {
+        $first = $g.Group[0]
+        $summaryData.Add([PSCustomObject][ordered]@{
+            Organization = [string]$first.Organization
+            Project      = [string]$first.Project
+            ResourceType = [string]$first.ResourceType
+            Region       = 'All'
+            Count        = $g.Count
+        }) | Out-Null
+    }
+    $summaryData.Add([PSCustomObject][ordered]@{ Organization=''; Project=''; ResourceType=''; Region=''; Count='' }) | Out-Null
+    $summaryData.Add([PSCustomObject][ordered]@{ Organization=''; Project=''; ResourceType='--- REGIONAL BREAKDOWN ---'; Region=''; Count='' }) | Out-Null
+    foreach ($g in @($allBillableDetailRows | Group-Object Organization,Project,ResourceType,Region | Sort-Object Name)) {
+        $first = $g.Group[0]
+        $summaryData.Add([PSCustomObject][ordered]@{
+            Organization = [string]$first.Organization
+            Project      = [string]$first.Project
+            ResourceType = [string]$first.ResourceType
+            Region       = [string]$first.Region
+            Count        = $g.Count
+        }) | Out-Null
+    }
+    Write-PlainCsv -Data $summaryData.ToArray() -Path $billableSummaryCsv -TextColumns @('Organization')
+    Write-Log -Level INFO -Message ("Cloud Config Billable Summary CSV written: {0}" -f (Split-Path $billableSummaryCsv -Leaf))
+}
+
+$billableStats = @{
+    TotalCount = $allBillableDetailRows.Count
+    ProjectCounts = @{}
+    RegionCounts = @{}
+    ProjectRegionCounts = @{}
+}
+foreach ($br in $allBillableDetailRows) {
+    $bProj = Normalize-Key -Key ([string]$br.Project)
+    $bRegion = Normalize-Key -Key ([string]$br.Region) -Default 'Global'
+    Add-CountToMap -Map $billableStats.ProjectCounts -Key $bProj -Default 'Unknown'
+    Add-CountToMap -Map $billableStats.RegionCounts -Key $bRegion -Default 'Global'
+    Add-CountToMap -Map $billableStats.ProjectRegionCounts -Key (New-Key2 -A $bProj -B $bRegion -DefaultB 'Global') -Default ''
 }
 
 # -------------------------
@@ -3909,6 +4407,9 @@ if ($selected.ContainsKey('DB')) {
 }
 if ($selected.ContainsKey('GKE')) {
     $summaryRows.Add([PSCustomObject]@{ Level='Overall'; ResourceType='GKECluster'; Project='All'; Region='All'; Zone='All'; Count=$stats.GKE.TotalCount; TotalSizeGB=(Round-Decimal -Value $gkeGb -Scale 6); TotalSizeTB=(Convert-GBToDecimalTB -GB $gkeGb -Scale 6); TotalSizeTiB=(Round-Decimal -Value ($gkeGb/[decimal]1024) -Scale 6) }) | Out-Null
+}
+if ($selected.ContainsKey('CLOUDCONFIG')) {
+    $summaryRows.Add([PSCustomObject]@{ Level='Overall'; ResourceType='CloudConfig'; Project='All'; Region='All'; Zone='All'; Count=$billableStats.TotalCount; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
 }
 
 1..4 | ForEach-Object { $summaryRows.Add((New-BlankSummaryRow)) | Out-Null }
@@ -3980,6 +4481,15 @@ foreach ($proj in $targetProjects) {
         }
     }
 
+    $projBillableCount = Get-MapCount -Map $billableStats.ProjectCounts -Key $proj
+    if ($projBillableCount -gt 0) {
+        if (-not $projectHeaderAdded) {
+            $summaryRows.Add([PSCustomObject]@{ Level=("Project summary for project [{0}]" -f $proj); ResourceType=''; Project=''; Region=''; Zone=''; Count=''; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
+            $projectHeaderAdded = $true
+        }
+        $summaryRows.Add([PSCustomObject]@{ Level='Project'; ResourceType='CloudConfig'; Project=$proj; Region='All'; Zone='All'; Count=$projBillableCount; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
+    }
+
     if ($projectHeaderAdded) {
         $summaryRows.Add((New-BlankSummaryRow)) | Out-Null
     }
@@ -4031,16 +4541,22 @@ if ($selected.ContainsKey('GKE')) {
     }
 }
 
+foreach ($region in @($billableStats.RegionCounts.Keys | Sort-Object)) {
+    $count = Get-MapCount -Map $billableStats.RegionCounts -Key $region
+    $summaryRows.Add([PSCustomObject]@{ Level='Region'; ResourceType='CloudConfig'; Project='All'; Region=$region; Zone='All'; Count=$count; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
+}
+
 1..4 | ForEach-Object { $summaryRows.Add((New-BlankSummaryRow)) | Out-Null }
 
-if ($selected.ContainsKey('VM')) {
-    foreach ($proj in $targetProjects) {
-        $projVmCount = Get-MapCount -Map $stats.VM.ProjectCounts -Key $proj
-        if ($projVmCount -eq 0) { continue }
+foreach ($proj in $targetProjects) {
+    $projVmCount = if ($selected.ContainsKey('VM')) { Get-MapCount -Map $stats.VM.ProjectCounts -Key $proj } else { 0 }
+    $projBillableCount = Get-MapCount -Map $billableStats.ProjectCounts -Key $proj
+    if ($projVmCount -eq 0 -and $projBillableCount -eq 0) { continue }
 
-        $summaryRows.Add([PSCustomObject]@{ Level=("Per region/zone in project [{0}]" -f $proj); ResourceType=''; Project=''; Region=''; Zone=''; Count=''; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
+    $summaryRows.Add([PSCustomObject]@{ Level=("Per region/zone in project [{0}]" -f $proj); ResourceType=''; Project=''; Region=''; Zone=''; Count=''; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
 
-        $prefix = $proj + '||'
+    $prefix = $proj + '||'
+    if ($projVmCount -gt 0) {
         $projRegionKeys = @($stats.VM.ProjectRegionCounts.Keys | Where-Object { $_.StartsWith($prefix) } | Sort-Object)
         foreach ($k in $projRegionKeys) {
             $parts = Split-Key2 -Key $k
@@ -4049,7 +4565,19 @@ if ($selected.ContainsKey('VM')) {
             $regionGb = if ($stats.VM.DiskGbByProjectRegion.ContainsKey($k)) { Convert-ToDecimal $stats.VM.DiskGbByProjectRegion[$k] } else { [decimal]0 }
             $summaryRows.Add([PSCustomObject]@{ Level='Region'; ResourceType='VM'; Project=$proj; Region=$region; Zone='All'; Count=$regionCount; TotalSizeGB=(Round-Decimal -Value $regionGb -Scale 6); TotalSizeTB=(Convert-GBToDecimalTB -GB $regionGb -Scale 6); TotalSizeTiB=(Round-Decimal -Value ($regionGb/[decimal]1024) -Scale 6) }) | Out-Null
         }
+    }
 
+    if ($projBillableCount -gt 0) {
+        $projBillableRegionKeys = @($billableStats.ProjectRegionCounts.Keys | Where-Object { $_.StartsWith($prefix) } | Sort-Object)
+        foreach ($k in $projBillableRegionKeys) {
+            $parts = Split-Key2 -Key $k
+            $region = [string]$parts[1]
+            $regionCount = [int]$billableStats.ProjectRegionCounts[$k]
+            $summaryRows.Add([PSCustomObject]@{ Level='Region'; ResourceType='CloudConfig'; Project=$proj; Region=$region; Zone='All'; Count=$regionCount; TotalSizeGB=''; TotalSizeTB=''; TotalSizeTiB='' }) | Out-Null
+        }
+    }
+
+    if ($projVmCount -gt 0) {
         1..2 | ForEach-Object { $summaryRows.Add((New-BlankSummaryRow)) | Out-Null }
 
         $projZoneKeys = @($stats.VM.ProjectZoneCounts.Keys | Where-Object { $_.StartsWith($prefix) } | Sort-Object)
@@ -4061,9 +4589,9 @@ if ($selected.ContainsKey('VM')) {
             $regionName = if ($stats.VM.ProjectZoneRegion.ContainsKey($k)) { [string]$stats.VM.ProjectZoneRegion[$k] } else { 'Unknown' }
             $summaryRows.Add([PSCustomObject]@{ Level='Zone'; ResourceType='VM'; Project=$proj; Region=$regionName; Zone=$zoneName; Count=$zoneCount; TotalSizeGB=(Round-Decimal -Value $zoneGb -Scale 6); TotalSizeTB=(Convert-GBToDecimalTB -GB $zoneGb -Scale 6); TotalSizeTiB=(Round-Decimal -Value ($zoneGb/[decimal]1024) -Scale 6) }) | Out-Null
         }
-
-        $summaryRows.Add((New-BlankSummaryRow)) | Out-Null
     }
+
+    $summaryRows.Add((New-BlankSummaryRow)) | Out-Null
 }
 
 if ($inventoryErrors.Count -gt 0) {

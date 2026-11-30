@@ -36,19 +36,25 @@ cd .\GoogleCloud
 .\CVGoogleCloudSizingScript.ps1 -ServiceAccount "C:\path\to\service-account.json" -Types VM,Storage,Fileshare
 ```
 
-## 3) Run only selected projects
+## 3) Run only Cloud Configuration
+
+```powershell
+.\CVGoogleCloudSizingScript.ps1 -ServiceAccount "C:\keys\gcp-sa.json" -Types CloudConfig
+```
+
+## 4) Run only selected projects
 
 ```powershell
 .\CVGoogleCloudSizingScript.ps1 -ServiceAccount "C:\path\to\service-account.json" -Projects "proj-a,proj-b"
 ```
 
-## 4) Skip selected projects
+## 5) Skip selected projects
 
 ```powershell
 .\CVGoogleCloudSizingScript.ps1 -ServiceAccount "C:\path\to\service-account.json" -Projects "proj-a,proj-b,proj-c" -SkipProjects "proj-b"
 ```
 
-## 5) Keep output folder and skip ZIP
+## 6) Keep output folder and skip ZIP
 
 ```powershell
 .\CVGoogleCloudSizingScript.ps1 -ServiceAccount "C:\path\to\service-account.json" -SkipZip -KeepOutputDir
