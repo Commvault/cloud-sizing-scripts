@@ -23,7 +23,7 @@
       - Default AWS CLI profile (IAM role assumed automatically in CloudShell/EC2)
       - Cross-account role assumption
 
-    Generates detailed Excel reports with both workload summaries and details,
+    Generates detailed Excel reports with both workload summaries, details and Cloud Config billable inventory,
     at the account level and across all accounts.
 
     Includes hierarchical progress tracking and detailed logging.
@@ -73,6 +73,12 @@
       (no -Services parameter)                        # Inventory all services (default)
       -Services EC2,S3,EFS,RDS,DynamoDB            # Multiple Services
 
+.PARAMETER CloudConfigOnly
+    Collect only Cloud Config billable resource inventory, skipping regular service sizing collectors.
+
+.PARAMETER ExcludeCloudConfig
+    Skip Cloud Config billable resource inventory and its report sheets.
+
 .OUTPUTS
     Creates a timestamped output directory with the following files:
 
@@ -80,6 +86,7 @@
         – Account-level report containing:
             • Workload-specific summaries (EC2, S3, RDS, EFS, FSx, DynamoDB, Redshift)
             • Workload-specific detailed sheets for each service
+            • Cloud Config summary and details
 
     - comprehensive_all_aws_accounts_summary_YYYY-MM-DD_HHMMSS.xlsx
         – Consolidated report across all AWS accounts with the same summary + details structure
@@ -138,8 +145,14 @@ param (
         'UnattachedVolumes',
         'All'
     )]
-    [string[]]$Services
+    [string[]]$Services,
+    [switch]$CloudConfigOnly,
+    [switch]$ExcludeCloudConfig
 )
+
+if ($CloudConfigOnly -and $ExcludeCloudConfig) {
+    throw "-CloudConfigOnly and -ExcludeCloudConfig cannot be used together."
+}
 
 
 [System.Threading.Thread]::CurrentThread.CurrentCulture = 'en-US'
@@ -321,7 +334,17 @@ if ($EnableTagProcessing.IsPresent) {
 
 $script:EnabledServices = @{}
 
-if ($Services -and $Services.Count -gt 0 -and -not ($Services -contains 'All')) {
+if ($CloudConfigOnly) {
+    foreach ($serviceName in $script:ServiceRegistry.Keys) {
+        $script:EnabledServices[$serviceName] = $false
+    }
+
+    Write-ScriptOutput "Cloud Config-only mode enabled. Regular service inventory is disabled." -Level Info
+    if ($Services) {
+        Write-ScriptOutput "-Services is ignored because -CloudConfigOnly was specified." -Level Warning
+    }
+}
+elseif ($Services -and $Services.Count -gt 0 -and -not ($Services -contains 'All')) {
 
     # Normalize input to uppercase
     $requestedServices = $Services | ForEach-Object { $_.ToUpper() }
@@ -384,6 +407,9 @@ $utcEndTime = $date.ToUniversalTime()
 $utcStartTime = $utcEndTime.AddDays(-7)
 
 $script:ServiceDataByAccount = @{}
+$script:BillableDataByAccount = @{}
+$script:BillableStatusByAccount = @{}
+$script:BillableResourceTypes = @()
 $script:AccountsProcessed = @()
 $script:AllOutputFiles = [System.Collections.ArrayList]::new()
 
@@ -405,14 +431,15 @@ function Show-ScriptProgress {
     param(
         [string]$Activity,
         [string]$Status = "",
-        [int]$PercentComplete = 0
+        [int]$PercentComplete = 0,
+        [switch]$Force
     )
 
     if (-not $script:LastProgressUpdate) { $script:LastProgressUpdate = Get-Date }
     $now = Get-Date
     $elapsed = $now - $script:LastProgressUpdate
 
-    if ($elapsed.TotalMilliseconds -lt 300 -and $PercentComplete -lt 100) {
+    if (-not $Force -and $elapsed.TotalMilliseconds -lt 300 -and $PercentComplete -lt 100) {
         return
     }
     $script:LastProgressUpdate = $now
@@ -516,6 +543,368 @@ function Initialize-ServiceCollections {
     }
 }
 
+function Initialize-BillableResourceTypes {
+    $script:BillableResourceTypes = @(
+        'VPC'
+        'CLASSIC_LOAD_BALANCER'
+        'NETWORK_LOAD_BALANCER'
+        'APPLICATION_LOAD_BALANCER'
+        'GATEWAY_LOAD_BALANCER'
+        'NAT_GATEWAY'
+        'INTERNET_GATEWAY'
+        'ELASTIC_IP_ADDRESS'
+        'DEDICATED_HOST'
+        'RDS_INSTANCE'
+        'FSX_FILESYSTEM'
+        'LAMBDA_FUNCTION'
+        'DYNAMO_DB_TABLE'
+        'SQS_QUEUE'
+        'SNS_TOPIC'
+        'EFS_FILE_SYSTEM'
+        'EKS_CLUSTER'
+        'ELASTIC_BEANSTALK_APPLICATION'
+        'ECR_REPOSITORY'
+        'VPC_LATTICE_SERVICE'
+        'AUTO_SCALING_GROUP'
+        'EVENT_BUS'
+        'SECRETS_MANAGER'
+        'WAF_WEB_ACL'
+        'VPC_ENDPOINT'
+        'S3_BUCKET'
+        'COGNITO_USER_POOL'
+        'COGNITO_IDENTITY_POOL'
+    )
+    $script:BillableConfigurationError = $null
+}
+
+function Add-BillableCollectionError {
+    param([string]$AccountId, [string]$Region, [string]$ResourceType, [string]$Message)
+
+    [void]$script:BillableStatusByAccount[$AccountId].Add([PSCustomObject][ordered]@{
+        AwsAccountId = "`u{200B}$AccountId"
+        Region = $Region
+        'Resource type' = $ResourceType
+        Status = 'Incomplete'
+        Error = $Message
+    })
+    Write-ScriptOutput "Cloud Config billable collection failed for $ResourceType in ${Region}: $Message" -Level Error
+}
+
+function Add-BillableServiceError {
+    param([string]$AccountId, [string]$Region, [string]$ServiceName, [string]$Message)
+
+    if ($ExcludeCloudConfig) { return }
+
+    $types = @{
+        S3 = 'S3_BUCKET'; EFS = 'EFS_FILE_SYSTEM'; FSX = 'FSX_FILESYSTEM'
+        RDS = 'RDS_INSTANCE'; DynamoDB = 'DYNAMO_DB_TABLE'
+    }
+    if ($types.ContainsKey($ServiceName) -and $script:BillableResourceTypes -contains $types[$ServiceName]) {
+        Add-BillableCollectionError -AccountId $AccountId -Region $Region -ResourceType $types[$ServiceName] -Message $Message
+    }
+}
+
+function Add-BillableResource {
+    param($AccountInfo, [string]$Region, [string]$Type, [string]$Id, [string]$Name)
+
+    if ([string]::IsNullOrWhiteSpace($Id)) {
+        Add-BillableCollectionError -AccountId $AccountInfo.Account -Region $Region -ResourceType $Type -Message 'Resource has no identifier.'
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($Name)) { $Name = $Id }
+    $key = "$Region|$Type|$Id"
+    if (-not $script:BillableDataByAccount[$AccountInfo.Account].ContainsKey($key)) {
+        $script:BillableDataByAccount[$AccountInfo.Account][$key] = [PSCustomObject][ordered]@{
+            AwsAccountId = "`u{200B}$($AccountInfo.Account)"
+            AwsAccountAlias = $AccountInfo.AccountAlias
+            Region = $Region
+            'Resource name' = $Name
+            'Resource ID' = $Id
+            'Resource type' = $Type
+        }
+    }
+}
+
+function Invoke-BillableAwsJson {
+    param([string[]]$Arguments, [string]$Region)
+
+    $output = & aws @Arguments --region $Region --output json --no-cli-pager 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw (($output | ForEach-Object { $_.ToString() }) -join ' ')
+    }
+    $json = ($output | ForEach-Object { $_.ToString() }) -join "`n"
+    if ([string]::IsNullOrWhiteSpace($json)) { throw 'AWS CLI returned an empty response.' }
+    return ($json | ConvertFrom-Json -ErrorAction Stop)
+}
+
+function Invoke-BillableInventory {
+    param($Credential, [string]$Region, $AccountInfo, [switch]$IncludeGlobalWaf, [switch]$S3Only, [string[]]$S3Regions)
+
+    $accountId = $AccountInfo.Account
+    if ($script:BillableConfigurationError) {
+        Add-BillableCollectionError -AccountId $accountId -Region $Region -ResourceType 'Configuration' -Message $script:BillableConfigurationError
+        return
+    }
+
+    $serviceDataMappings = @{
+        S3_BUCKET = @{ Service = 'S3'; Id = 'BucketName'; Name = 'BucketName' }
+        EFS_FILE_SYSTEM = @{ Service = 'EFS'; Id = 'FileSystemId'; Name = 'FileSystemId' }
+        FSX_FILESYSTEM = @{ Service = 'FSX'; Id = 'FileSystemId'; Name = 'FileSystemId' }
+        RDS_INSTANCE = @{ Service = 'RDS'; Id = 'DBInstanceIdentifier'; Name = 'DBInstanceIdentifier' }
+        DYNAMO_DB_TABLE = @{ Service = 'DynamoDB'; Id = 'TableName'; Name = 'TableName' }
+    }
+    $awsApiDefinitions = @{
+        VPC = @{ Args = @('ec2','describe-vpcs'); Items = 'Vpcs'; Id = 'VpcId' }
+        CLASSIC_LOAD_BALANCER = @{ Args = @('elb','describe-load-balancers'); Items = 'LoadBalancerDescriptions'; Id = 'LoadBalancerName' }
+        NETWORK_LOAD_BALANCER = @{ Args = @('elbv2','describe-load-balancers'); Items = 'LoadBalancers'; Id = 'LoadBalancerArn'; Name = 'LoadBalancerName'; Kind = 'network' }
+        APPLICATION_LOAD_BALANCER = @{ Args = @('elbv2','describe-load-balancers'); Items = 'LoadBalancers'; Id = 'LoadBalancerArn'; Name = 'LoadBalancerName'; Kind = 'application' }
+        GATEWAY_LOAD_BALANCER = @{ Args = @('elbv2','describe-load-balancers'); Items = 'LoadBalancers'; Id = 'LoadBalancerArn'; Name = 'LoadBalancerName'; Kind = 'gateway' }
+        NAT_GATEWAY = @{ Args = @('ec2','describe-nat-gateways'); Items = 'NatGateways'; Id = 'NatGatewayId' }
+        INTERNET_GATEWAY = @{ Args = @('ec2','describe-internet-gateways'); Items = 'InternetGateways'; Id = 'InternetGatewayId' }
+        ELASTIC_IP_ADDRESS = @{ Args = @('ec2','describe-addresses'); Items = 'Addresses'; Id = 'AllocationId'; Name = 'PublicIp' }
+        DEDICATED_HOST = @{ Args = @('ec2','describe-hosts'); Items = 'Hosts'; Id = 'HostId' }
+        RDS_INSTANCE = @{ Args = @('rds','describe-db-instances'); Items = 'DBInstances'; Id = 'DBInstanceIdentifier' }
+        FSX_FILESYSTEM = @{ Args = @('fsx','describe-file-systems'); Items = 'FileSystems'; Id = 'FileSystemId' }
+        LAMBDA_FUNCTION = @{ Args = @('lambda','list-functions'); Items = 'Functions'; Id = 'FunctionArn'; Name = 'FunctionName' }
+        DYNAMO_DB_TABLE = @{ Args = @('dynamodb','list-tables'); Items = 'TableNames' }
+        SQS_QUEUE = @{ Args = @('sqs','list-queues'); Items = 'QueueUrls' }
+        SNS_TOPIC = @{ Args = @('sns','list-topics'); Items = 'Topics'; Id = 'TopicArn' }
+        EFS_FILE_SYSTEM = @{ Args = @('efs','describe-file-systems'); Items = 'FileSystems'; Id = 'FileSystemId' }
+        EKS_CLUSTER = @{ Args = @('eks','list-clusters'); Items = 'clusters' }
+        ELASTIC_BEANSTALK_APPLICATION = @{ Args = @('elasticbeanstalk','describe-applications'); Items = 'Applications'; Id = 'ApplicationName' }
+        ECR_REPOSITORY = @{ Args = @('ecr','describe-repositories'); Items = 'repositories'; Id = 'repositoryArn'; Name = 'repositoryName' }
+        VPC_LATTICE_SERVICE = @{ Args = @('vpc-lattice','list-services'); Items = 'items'; Id = 'id'; Name = 'name' }
+        AUTO_SCALING_GROUP = @{ Args = @('autoscaling','describe-auto-scaling-groups'); Items = 'AutoScalingGroups'; Id = 'AutoScalingGroupName' }
+        EVENT_BUS = @{ Args = @('events','list-event-buses'); Items = 'EventBuses'; Id = 'Arn'; Name = 'Name' }
+        SECRETS_MANAGER = @{ Args = @('secretsmanager','list-secrets'); Items = 'SecretList'; Id = 'ARN'; Name = 'Name' }
+        WAF_WEB_ACL = @{ Args = @('wafv2','list-web-acls','--scope','REGIONAL'); Items = 'WebACLs'; Id = 'ARN'; Name = 'Name' }
+        VPC_ENDPOINT = @{ Args = @('ec2','describe-vpc-endpoints'); Items = 'VpcEndpoints'; Id = 'VpcEndpointId' }
+        COGNITO_USER_POOL = @{ Args = @('cognito-idp','list-user-pools','--max-results','60'); Items = 'UserPools'; Id = 'Id'; Name = 'Name' }
+        COGNITO_IDENTITY_POOL = @{ Args = @('cognito-identity','list-identity-pools','--max-results','60'); Items = 'IdentityPools'; Id = 'IdentityPoolId'; Name = 'IdentityPoolName' }
+    }
+
+    $oldEnvironment = @{}
+    foreach ($name in @('AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY','AWS_SESSION_TOKEN')) {
+        $oldEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    try {
+        if ($Credential) {
+            if (-not ($Credential.PSObject.Methods.Name -contains 'GetCredentials')) {
+                throw 'The AWS credential object cannot be used by the AWS CLI.'
+            }
+            $cliCredential = $Credential.GetCredentials()
+            if (-not $cliCredential.AccessKey -or -not $cliCredential.SecretKey) {
+                throw 'The AWS credential object does not contain usable credentials.'
+            }
+            [Environment]::SetEnvironmentVariable('AWS_ACCESS_KEY_ID', $cliCredential.AccessKey, 'Process')
+            [Environment]::SetEnvironmentVariable('AWS_SECRET_ACCESS_KEY', $cliCredential.SecretKey, 'Process')
+            [Environment]::SetEnvironmentVariable('AWS_SESSION_TOKEN', $cliCredential.Token, 'Process')
+        }
+        $awsAvailable = $null -ne (Get-Command aws -ErrorAction SilentlyContinue)
+        $responseCache = @{}
+        $resourceTypes = @($script:BillableResourceTypes | Where-Object {
+            if ($S3Only) { $_ -eq 'S3_BUCKET' }
+            else { $_ -ne 'S3_BUCKET' -or $script:EnabledServices['S3'] }
+        })
+        $globalWafRequired = -not $S3Only -and $IncludeGlobalWaf -and $script:Config.Partition -ne 'GovCloud' -and $script:BillableResourceTypes -contains 'WAF_WEB_ACL'
+        $totalSteps = $resourceTypes.Count + [int]$globalWafRequired
+        $completedSteps = 0
+        $progressActivity = if ($S3Only) { 'Cloud Config S3 (selected regions)' } else { "Cloud Config $Region" }
+        foreach ($type in $resourceTypes) {
+            Show-ScriptProgress -Activity $progressActivity -Status "Discovering $type ($completedSteps of $totalSteps complete)" -PercentComplete (($completedSteps / $totalSteps) * 100) -Force
+            $completedSteps++
+            if ($serviceDataMappings.ContainsKey($type) -and $script:EnabledServices[$serviceDataMappings[$type].Service]) {
+                $mapping = $serviceDataMappings[$type]
+                foreach ($item in $script:ServiceDataByAccount[$accountId][$mapping.Service]) {
+                    $itemRegion = [string]$item.Region
+                    if ([string]::IsNullOrWhiteSpace($itemRegion)) {
+                        $itemRegion = 'us-east-1'
+                    } elseif ($itemRegion -eq 'EU') {
+                        $itemRegion = 'eu-west-1'
+                    } else {
+                        $itemRegion = Format-RegionName -Region $itemRegion
+                    }
+
+                    if ($itemRegion -eq $Region) {
+                        Add-BillableResource -AccountInfo $AccountInfo -Region $itemRegion -Type $type -Id $item.($mapping.Id) -Name $item.($mapping.Name)
+                    }
+                }
+                continue
+            }
+            if (-not $awsAvailable) {
+                Add-BillableCollectionError -AccountId $accountId -Region $Region -ResourceType $type -Message 'AWS CLI is not installed or not on PATH.'
+                continue
+            }
+            try {
+                if ($type -eq 'S3_BUCKET') {
+                    $buckets = Invoke-BillableAwsJson -Arguments @('s3api','list-buckets','--max-buckets','10000') -Region $Region #max-buckets set to 10000 is per response page size, not a limit on the total number of buckets
+                    $bucketCount = @($buckets.Buckets).Count
+                    $bucketNumber = 0
+                    foreach ($bucket in $buckets.Buckets) {
+                        $bucketNumber++
+                        Show-ScriptProgress -Activity $progressActivity -Status "Discovering S3_BUCKET: bucket $bucketNumber of $bucketCount ($($bucket.Name))" -PercentComplete (($bucketNumber / [math]::Max($bucketCount, 1)) * 100) -Force
+                        try {
+                            $bucketRegion = $bucket.BucketRegion
+                            if ([string]::IsNullOrWhiteSpace($bucketRegion)) {
+                                $location = Invoke-BillableAwsJson -Arguments @('s3api','get-bucket-location','--bucket',$bucket.Name) -Region $Region
+                                $bucketRegion = if (-not $location.LocationConstraint) { 'us-east-1' } elseif ($location.LocationConstraint -eq 'EU') { 'eu-west-1' } else { $location.LocationConstraint }
+                            }
+                            $bucketRegion = Format-RegionName -Region $bucketRegion
+                            if ($S3Regions -contains $bucketRegion) {
+                                Add-BillableResource -AccountInfo $AccountInfo -Region $bucketRegion -Type $type -Id $bucket.Name -Name $bucket.Name
+                            }
+                        }
+                        catch {
+                            Add-BillableCollectionError -AccountId $accountId -Region $Region -ResourceType $type -Message "Could not determine region for bucket $($bucket.Name): $($_.Exception.Message)"
+                        }
+                    }
+                    continue
+                }
+                if (-not $awsApiDefinitions.ContainsKey($type)) { throw "No inventory collector is defined for billable type $type." }
+                $spec = $awsApiDefinitions[$type]
+                $cacheKey = $spec.Args -join '|'
+                if (-not $responseCache.ContainsKey($cacheKey)) {
+                    $responseCache[$cacheKey] = Invoke-BillableAwsJson -Arguments $spec.Args -Region $Region
+                }
+                foreach ($response in @($responseCache[$cacheKey])) {
+                    foreach ($item in $response.($spec.Items)) {
+                        if ($spec.Kind -and $item.Type -ne $spec.Kind) { continue }
+                        if ($type -eq 'RDS_INSTANCE' -and $item.Engine -match '^(?i:docdb)') { continue }
+                        if ($type -eq 'VPC_LATTICE_SERVICE' -and (($item.arn -split ':')[4] -ne $accountId)) { continue }
+                        $id = if ($item -is [string]) { $item } else { $item.($spec.Id) }
+                        $name = if ($spec.Name) { $item.($spec.Name) } else { $null }
+                        if ($type -eq 'ELASTIC_IP_ADDRESS' -and -not $id) { $id = $item.PublicIp }
+                        if (-not $name -and $item.Tags) {
+                            $nameTag = $item.Tags | Where-Object { $_.Key -eq 'Name' } | Select-Object -First 1
+                            if ($nameTag) { $name = $nameTag.Value }
+                        }
+                        if (-not $name -and $type -eq 'SNS_TOPIC') { $name = ($id -split ':')[-1] }
+                        if (-not $name -and $type -eq 'SQS_QUEUE') { $name = ($id -split '/')[-1] }
+                        Add-BillableResource -AccountInfo $AccountInfo -Region $Region -Type $type -Id $id -Name $name
+                    }
+                }
+            }
+            catch {
+                Add-BillableCollectionError -AccountId $accountId -Region $Region -ResourceType $type -Message $_.Exception.Message
+            }
+        }
+        if ($globalWafRequired) {
+            Show-ScriptProgress -Activity $progressActivity -Status "Discovering global WAF_WEB_ACL ($completedSteps of $totalSteps complete)" -PercentComplete (($completedSteps / $totalSteps) * 100) -Force
+            try {
+                if (-not $awsAvailable) { throw 'AWS CLI is not installed or not on PATH.' }
+                $globalAcls = Invoke-BillableAwsJson -Arguments @('wafv2','list-web-acls','--scope','CLOUDFRONT') -Region 'us-east-1'
+                foreach ($acl in $globalAcls.WebACLs) {
+                    Add-BillableResource -AccountInfo $AccountInfo -Region 'Global' -Type 'WAF_WEB_ACL' -Id $acl.ARN -Name $acl.Name
+                }
+            }
+            catch {
+                Add-BillableCollectionError -AccountId $accountId -Region 'Global' -ResourceType 'WAF_WEB_ACL (CLOUDFRONT)' -Message $_.Exception.Message
+            }
+        }
+        Show-ScriptProgress -Activity $progressActivity -Status "Resource types processed" -PercentComplete 100 -Force
+    }
+    catch {
+        Add-BillableCollectionError -AccountId $accountId -Region $Region -ResourceType 'Credentials' -Message $_.Exception.Message
+    }
+    finally {
+        foreach ($name in $oldEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $oldEnvironment[$name], 'Process')
+        }
+    }
+}
+
+function Add-BillableSheets {
+    param(
+        [System.Collections.IDictionary]$DataSheets,
+        [string[]]$AccountIds,
+        [switch]$IncludeAccountTotals
+    )
+
+    $details = @()
+    $status = @()
+    foreach ($accountId in $AccountIds) {
+        $details += @($script:BillableDataByAccount[$accountId].Values)
+        $status += @($script:BillableStatusByAccount[$accountId])
+    }
+    $summary = @()
+    $regionalRows = @()
+    $groups = $details | Group-Object AwsAccountId, AwsAccountAlias, 'Resource type', Region
+    foreach ($group in $groups) {
+        $first = $group.Group[0]
+        $row = [ordered]@{}
+        $row['AwsAccountId'] = $first.AwsAccountId
+        $row['AwsAccountAlias'] = $first.AwsAccountAlias
+        $row['Resource Type'] = $first.'Resource type'
+        $row['Region'] = $first.Region
+        $row['count'] = $group.Count
+        $regionalRows += [PSCustomObject]$row
+    }
+    if ($IncludeAccountTotals) {
+        $allRegionRows = @()
+        $accountGroups = $details | Group-Object AwsAccountId, AwsAccountAlias, 'Resource type'
+        foreach ($group in $accountGroups) {
+            $first = $group.Group[0]
+            $row = [ordered]@{}
+            $row['AwsAccountId'] = $first.AwsAccountId
+            $row['AwsAccountAlias'] = $first.AwsAccountAlias
+            $row['Resource Type'] = $first.'Resource type'
+            $row['Region'] = 'All'
+            $row['count'] = $group.Count
+            $allRegionRows += [PSCustomObject]$row
+        }
+
+        $summary += [PSCustomObject][ordered]@{
+            AwsAccountId = ''
+            AwsAccountAlias = ''
+            'Resource Type' = '--- ALL REGIONS ---'
+            Region = ''
+            count = ''
+        }
+        $summary += $allRegionRows
+        $summary += [PSCustomObject][ordered]@{
+            AwsAccountId = ''
+            AwsAccountAlias = ''
+            'Resource Type' = ''
+            Region = ''
+            count = ''
+        }
+        $summary += [PSCustomObject][ordered]@{
+            AwsAccountId = ''
+            AwsAccountAlias = ''
+            'Resource Type' = '--- REGIONAL BREAKDOWN ---'
+            Region = ''
+            count = ''
+        }
+        $summary += $regionalRows
+    } else {
+        $summary += $regionalRows
+    }
+    if ($status.Count -gt 0) {
+        $warning = [ordered]@{}
+        $warning['AwsAccountId'] = ''
+        $warning['AwsAccountAlias'] = ''
+        $warning['Resource Type'] = 'INCOMPLETE - see execution log'
+        $warning['Region'] = ''
+        $warning['count'] = ''
+        $summary = @([PSCustomObject]$warning) + $summary
+    }
+    if ($summary.Count -eq 0) {
+        $empty = [ordered]@{}
+        $empty['AwsAccountId'] = ''
+        $empty['AwsAccountAlias'] = ''
+        $empty['Resource Type'] = ''; $empty['Region'] = ''; $empty['count'] = ''
+        $summary = @([PSCustomObject]$empty)
+    }
+    if ($details.Count -eq 0) {
+        $details = @([PSCustomObject][ordered]@{
+            AwsAccountId = ''; AwsAccountAlias = ''; Region = ''
+            'Resource name' = ''; 'Resource ID' = ''; 'Resource type' = ''
+        })
+    }
+    $DataSheets['Cloud Config Billable Summary'] = $summary
+    $DataSheets['Cloud Config Billable Details'] = $details
+}
+
 function Invoke-ServiceInventory {
     param(
         [string]$ServiceName,
@@ -542,6 +931,7 @@ function Invoke-ServiceInventory {
 
         if (-not (Get-Command $serviceConfig.GetCommand -ErrorAction SilentlyContinue)) {
             Write-ScriptOutput "Command $($serviceConfig.GetCommand) not available. Install the appropriate AWS Tools module for $ServiceName." -Level Warning
+            Add-BillableServiceError -AccountId $AccountInfo.Account -Region $Region -ServiceName $ServiceName -Message "Command $($serviceConfig.GetCommand) is unavailable."
             return
         }
 
@@ -568,6 +958,7 @@ function Invoke-ServiceInventory {
 
         if (-not $resolvedCommand) {
             Write-ScriptOutput "Command $($serviceConfig.GetCommand) not available. Install the appropriate AWS Tools module for $ServiceName." -Level Warning
+            Add-BillableServiceError -AccountId $AccountInfo.Account -Region $Region -ServiceName $ServiceName -Message "Command $($serviceConfig.GetCommand) is unavailable."
             return
         }
 
@@ -606,6 +997,12 @@ function Invoke-ServiceInventory {
 
             $processedItem = & $serviceConfig.ProcessorFunction -Item $item -Credential $Credential -Region $Region -AccountInfo $AccountInfo -AccountAlias $AccountAlias
 
+            if (-not $processedItem -and -not ($ServiceName -eq 'RDS' -and $item.Engine -match '^(?i:docdb)')) {
+                if ($ExcludeCloudConfig -and $ServiceName -in @('S3', 'EFS', 'FSX', 'RDS', 'DynamoDB')) {
+                    Write-ScriptOutput "Failed to process $ServiceName resource $itemId in ${Region}." -Level Error
+                }
+                Add-BillableServiceError -AccountId $AccountInfo.Account -Region $Region -ServiceName $ServiceName -Message "Failed to process resource $itemId."
+            }
             if ($processedItem) {
                 if ($processedItem -is [Array]) {
                     foreach ($singleItem in $processedItem) {
@@ -624,6 +1021,7 @@ function Invoke-ServiceInventory {
     }
     catch {
         Write-ScriptOutput "Failed to get $ServiceName for region $Region`: $_" -Level Error
+        Add-BillableServiceError -AccountId $AccountInfo.Account -Region $Region -ServiceName $ServiceName -Message $_.Exception.Message
     }
 }
 
@@ -712,6 +1110,7 @@ function Process-S3Bucket {
         }
         catch {
             Write-ScriptOutput "Warning: could not determine region for bucket $bucketName, using passed region '$Region' : $_" -Level Warning
+            Add-BillableServiceError -AccountId $AccountInfo.Account -Region $Region -ServiceName 'S3' -Message "Could not determine region for bucket ${bucketName}: $($_.Exception.Message)"
             $actualRegion = if ($Region) { $Region } else { "us-east-1" }
         }
 
@@ -2167,6 +2566,9 @@ function New-AccountLevelSummary {
             }
         }
 
+        if (-not $ExcludeCloudConfig) {
+            Add-BillableSheets -DataSheets $dataSheets -AccountIds @($AccountId)
+        }
         $result = Export-DataToExcel -FilePath $accountSummaryFile -DataSheets $dataSheets
 
         if ($result) {
@@ -2269,8 +2671,10 @@ function Export-DataToExcel {
         $worksheetOrder = @(
             "EC2 Summary", "S3 Summary","EFS Summary", "FSX Summary","FSx SVM Summary",
             "RDS Summary", "DynamoDB Summary", "Redshift Summary","DocumentDB Summary","EKS Summary", "Unattached Volume Summary",
+            "Cloud Config Billable Summary",
             "EC2 Details", "S3 Details", "EFS Details", "FSx Details", "FSx SVM Details",
-            "RDS Details", "DynamoDB Details", "Redshift Details", "DocumentDB Details", "EKS Details","Unattached Volumes Details"
+            "RDS Details", "DynamoDB Details", "Redshift Details", "DocumentDB Details", "EKS Details","Unattached Volumes Details",
+            "Cloud Config Billable Details"
         )
         foreach ($sheetName in $worksheetOrder) {
             if ($DataSheets.Keys -contains $sheetName) {
@@ -2532,7 +2936,17 @@ function Invoke-AWSDataCollection {
         Write-ScriptOutput "Processing AWS Account: $($accountInfo.Account) ($($accountInfo.AccountAlias))" -Level Success
 
         Initialize-ServiceCollections -AccountId $accountInfo.Account
+        if (-not $script:BillableDataByAccount.ContainsKey($accountInfo.Account)) {
+            $script:BillableDataByAccount[$accountInfo.Account] = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+            $script:BillableStatusByAccount[$accountInfo.Account] = [System.Collections.ArrayList]::new()
+        }
         $script:AccountsProcessed += $accountInfo
+        if (-not $awsRegions -and -not $ExcludeCloudConfig) {
+            Add-BillableCollectionError -AccountId $accountInfo.Account -Region '' -ResourceType 'Regions' -Message 'No regions were available for inventory.'
+        }
+        elseif (-not $awsRegions) {
+            Write-ScriptOutput "No regions were available for inventory." -Level Error
+        }
 
         $awsRegionCounter = 1
         foreach ($awsRegion in $awsRegions) {
@@ -2545,7 +2959,15 @@ function Invoke-AWSDataCollection {
                 Invoke-ServiceInventory -ServiceName $serviceName -Credential $Credential -Region $awsRegion -AccountInfo $accountInfo -AccountAlias $accountInfo.AccountAlias
             }
 
+            if (-not $ExcludeCloudConfig) {
+                Invoke-BillableInventory -Credential $Credential -Region $awsRegion -AccountInfo $accountInfo -IncludeGlobalWaf:($awsRegionCounter -eq 1)
+            }
             $awsRegionCounter++
+        }
+
+        if ($awsRegions -and -not $ExcludeCloudConfig -and -not $script:EnabledServices['S3'] -and $script:BillableResourceTypes -contains 'S3_BUCKET') {
+            $s3Regions = @($awsRegions | ForEach-Object { Format-RegionName -Region $_ })
+            Invoke-BillableInventory -Credential $Credential -Region $s3Regions[0] -AccountInfo $accountInfo -S3Only -S3Regions $s3Regions
         }
 
         Write-ScriptOutput "Region processing completed for account $($accountInfo.Account)" -Level Success
@@ -2959,6 +3381,9 @@ function ComprehensiveSummary {
             }
         }
 
+        if (-not $ExcludeCloudConfig) {
+            Add-BillableSheets -DataSheets $dataSheets -AccountIds @($script:BillableDataByAccount.Keys) -IncludeAccountTotals
+        }
         $result = Export-DataToExcel -FilePath $comprehensiveFile -DataSheets $dataSheets
 
         if ($result) {
@@ -3362,6 +3787,7 @@ try {
         Write-ScriptOutput "Parsed profiles: $($profileList -join ', ')" -Level Info
     }
 
+    Initialize-BillableResourceTypes
     Invoke-AuthenticationScenarios
 
     Write-ScriptOutput "=== Processing Summary ===" -Level Success

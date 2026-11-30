@@ -18,7 +18,7 @@ This PowerShell script inventories Azure resources across subscriptions to assis
 4. Upload this script:
    Use the Cloud Shell file upload feature to upload `CVAzureCloudSizingScript.ps1`
 
-5. Run the script (examples below). With no parameters it scans all accessible subscriptions and all supported resource types.
+5. Run the script (examples below). With no `-Types` parameter it scans all accessible subscriptions and all supported sizing and CloudConfig resource types.
 
 #### Method 2 (Alternative) – Run Locally with PowerShell 7
 
@@ -52,7 +52,7 @@ This PowerShell script inventories Azure resources across subscriptions to assis
 
 #### Common Parameters
 * `-Subscriptions`  Comma-separated list of subscription names or IDs. Omit to include all accessible subscriptions.
-* `-Types`          Comma-separated list of resource types to limit discovery (e.g. `VM,Storage,NetApp,SQL,Cosmos,AKS`). Omit for all supported types.
+* `-Types`          Comma-separated list of resource types to limit discovery (e.g. `VM,Storage,NetApp,SQL,Cosmos,AKS,CloudConfig`). Omit to include all supported types, including CloudConfig.
 
 #### Supported Resource Types
 * `VM` - Virtual Machines with disk sizing
@@ -62,6 +62,7 @@ This PowerShell script inventories Azure resources across subscriptions to assis
 * `SQL` - SQL Managed Instances, SQL Databases, MySQL Servers, PostgreSQL Servers
 * `Cosmos` - CosmosDB Accounts with storage metrics
 * `AKS` - Azure Kubernetes Service clusters with persistent volume information
+* `CloudConfig` - General ARM inventory for all resource types supported by CloudConfig, with a separate CSV for each type
 
 #### Example Invocations
 ```powershell
@@ -85,7 +86,15 @@ This PowerShell script inventories Azure resources across subscriptions to assis
 
 # Only AKS clusters across all subscriptions
 ./CVAzureCloudSizingScript.ps1 -Types AKS
+
+# General ARM inventory for all supported CloudConfig resource types
+./CVAzureCloudSizingScript.ps1 -Types CloudConfig
+
+# CloudConfig inventory for selected subscriptions (comma-separated values also work with PowerShell.exe -File)
+./CVAzureCloudSizingScript.ps1 -Types CloudConfig -Subscriptions "Production","Development"
 ```
+
+CloudConfig permission failures are logged as warnings for the affected resource type; the script continues scanning other types. Ensure the account has Reader access to the target subscriptions.
 
 #### Important Notes for Subscription Names
 * **Always use quotes** for subscription names that contain spaces:
@@ -120,6 +129,7 @@ The script creates a timestamped output directory with the following files:
 - `azure_aks_clusters_YYYY-MM-DD_HHMMSS.csv` - AKS Clusters inventory with node and storage information
 - `azure_aks_persistent_volumes_YYYY-MM-DD_HHMMSS.csv` - AKS Persistent Volumes inventory
 - `azure_aks_persistent_volume_claims_YYYY-MM-DD_HHMMSS.csv` - AKS Persistent Volume Claims inventory
+- `azure_cloudconfig_<ResourceType>_YYYY-MM-DD_HHMMSS.csv` - CloudConfig resource details, one CSV per type with discovered resources
 - `azure_inventory_summary_YYYY-MM-DD_HHMMSS.csv` - Comprehensive summary with regional breakdowns
 - `azure_sizing_script_output_YYYY-MM-DD_HHMMSS.log` - Complete execution log
 - `azure_sizing_YYYY-MM-DD_HHMMSS.zip` - ZIP archive containing all output files

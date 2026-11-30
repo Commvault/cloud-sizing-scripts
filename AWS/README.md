@@ -16,6 +16,8 @@ The script collects information for the following services:
 - **Redshift** — Clusters  
 - **EKS** — Clusters and Associated PVCs
 
+The script also creates a Cloud Config-style billable resource inventory by querying supported AWS service APIs.
+
 The inventory captures **provisioned size details for applicable services** (and **used size for S3**), along with other configuration and metadata information.  
 Results are exported as timestamped Excel workbooks and consolidated ZIP archives for easy sharing and reporting.
 
@@ -111,7 +113,8 @@ Method 2 — Run locally
 - -CrossAccountRoleName "<RoleName>" — role to assume in target accounts.
 - -Regions "us-east-1,us-west-2" — comma-separated regions to query.
 - -Services EC2,S3,RDS — Comma-separated list of services to inventory (see **Service Filtering** below).
-
+- -CloudConfigOnly — Collect Cloud Config billable resource inventory without running regular service sizing collectors.
+- -ExcludeCloudConfig — Skip Cloud Config billable resource inventory and its report sheets.
 
 **Service Filtering:**
 
@@ -139,6 +142,24 @@ By default, the script inventories **all available services**. To inventory only
 ./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -Services All
 ```
 - **Note – Without quotes** `./CVAWSCloudSizingScript.ps1 -Services EC2,S3` — Enables PowerShell tab-completion for service names
+
+**Cloud Config Only:**
+
+Use the `-CloudConfigOnly` parameter to collect only the Cloud Config billable resource inventory, skipping regular service sizing collectors. When this parameter is specified, the `-Services` parameter is ignored.
+
+**Cloud Config Only Example:**
+```powershell
+# Collect only Cloud Config billable resource inventory
+./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -CloudConfigOnly
+```
+
+**Exclude Cloud Config:**
+
+Use `-ExcludeCloudConfig` to run the selected service collectors without collecting Cloud Config billable resources or adding their report sheets. Without `-Services`, all regular services are collected. This switch cannot be combined with `-CloudConfigOnly`.
+
+```powershell
+./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -Services EC2,S3 -ExcludeCloudConfig
+```
 
 **Credential Files:**
 - Creds.txt (AWS shared credentials format)
@@ -176,6 +197,8 @@ aws_secret_access_key = <SecretKey2>
 # Inventory only S3, EC2, and UnattachedVolumes
 ./CVAWSCloudSizingScript.ps1 -UserSpecifiedProfileNames "prod,dev" -ProfileLocation ".\Creds.txt" -Regions "us-east-2" -Services S3,EC2,UnattachedVolumes
 
+# Collect only Cloud Config billable resource inventory
+./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -CloudConfigOnly
 ```
 
 

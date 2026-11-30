@@ -10,17 +10,19 @@
 
 .PARAMETER Types
     Optional. Restrict inventory to specific resource types.
-    Valid values: VM, Storage, FileShare, NetApp, SQL, Cosmos, AKS
-    If not specified, all supported resource types will be inventoried.
+    Valid values: VM, Storage, FileShare, NetApp, SQL, Cosmos, AKS, CloudConfig.
+    CloudConfig discovers all resource types supported by AzureResourceInventoryScript.
+    If not specified, all sizing resource types and CloudConfig are inventoried.
     Note: MySQL and PostgreSQL servers are included as part of SQL inventory.
     
 .PARAMETER Subscriptions
     Optional. Target specific subscriptions by name or ID.
+    Accepts multiple array values or a comma-separated string.
     If not specified, all accessible subscriptions will be processed.
     
 .EXAMPLE  
     .\CVAzureCloudSizingScript.ps1  
-    # Inventories all resources in all accessible subscriptions  
+    # Inventories all sizing and CloudConfig resources in all accessible subscriptions
 .EXAMPLE  
     .\CVAzureCloudSizingScript.ps1 -Types VM,Storage,AKS  
     # Inventories VMs, Storage Accounts, and AKS clusters in all subscriptions
@@ -65,6 +67,14 @@
     .\CVAzureCloudSizingScript.ps1 -Subscriptions xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
     # Inventories all resources in the subscription with the specified Subscription ID
 
+.EXAMPLE
+    .\CVAzureCloudSizingScript.ps1 -Types CloudConfig
+    # Discovers all supported general ARM resource types and writes per-type CSV files
+
+.EXAMPLE
+    PowerShell.exe -ExecutionPolicy Bypass -File .\CVAzureCloudSizingScript.ps1 -Types CloudConfig -Subscriptions "ARS-staging,ax-dev-testing-01"
+    # Runs CloudConfig discovery for the two named subscriptions
+
 .OUTPUTS
     Creates timestamped output directory with the following files:
     - azure_vm_info_YYYY-MM-DD_HHMMSS.csv - VM inventory with disk sizing
@@ -79,6 +89,7 @@
     - azure_aks_clusters_YYYY-MM-DD_HHMMSS.csv - AKS Clusters inventory with node and storage information
     - azure_aks_persistent_volumes_YYYY-MM-DD_HHMMSS.csv - AKS Persistent Volumes inventory
     - azure_aks_persistent_volume_claims_YYYY-MM-DD_HHMMSS.csv - AKS Persistent Volume Claims inventory
+    - azure_cloudconfig_<ResourceType>_YYYY-MM-DD_HHMMSS.csv - CloudConfig resource details, one CSV per resource type
     - azure_inventory_summary_YYYY-MM-DD_HHMMSS.csv - Comprehensive summary with regional breakdowns
     - azure_sizing_script_output_YYYY-MM-DD_HHMMSS.log - Complete execution log
     - azure_sizing_YYYY-MM-DD_HHMMSS.zip - ZIP archive containing all output files
@@ -89,7 +100,7 @@
     - Az.Compute (for VM sizing)
     - Az.Storage (for Storage Accounts and File Shares)
     - Az.Monitor (for performance metrics)
-    - Az.Resources (for resource group and subscription information)
+    - Az.Resources (for resource group, subscription, and CloudConfig resource discovery)
     - Az.NetAppFiles (for NetApp Volumes)
     - Az.CosmosDB (for CosmosDB accounts)
     - Az.Sql (for Azure SQL databases and servers)
@@ -99,6 +110,7 @@
     - Az.SqlVirtualMachine (for SQL Server VM identification)
     
     Script must be run by a user with appropriate Azure permissions to read VMs, Storage Accounts, File Shares, NetApp Volumes, SQL resources, CosmosDB accounts, MySQL servers, PostgreSQL servers, and AKS clusters
+    CloudConfig resource discovery requires read access to the selected subscriptions. Permission failures are logged as warnings per resource type and do not stop the remaining CloudConfig scans.
     VM disk sizing includes both OS disks and data disks with error handling for inaccessible disks
     Storage Account, File Share, NetApp Files, CosmosDB, MySQL, and PostgreSQL metrics are retrieved from Azure Monitor for the last 1 hour
     
@@ -491,7 +503,51 @@ $ResourceTypeMap = @{
     "SQL"        = "SqlInventory"
     "COSMOS"     = "CosmosDBs"
     "AKS"        = "AKSClusters"
+    "CLOUDCONFIG" = "CloudConfigResources"
 }  
+
+$CloudConfigResourceDefinitions = @(
+    [pscustomobject]@{ Name = 'AppConfiguration'; ResourceTypes = @('Microsoft.AppConfiguration/configurationStores') }
+    [pscustomobject]@{ Name = 'AppService'; ResourceTypes = @('Microsoft.Web/sites') }
+    [pscustomobject]@{ Name = 'ApplicationGateway'; ResourceTypes = @('Microsoft.Network/applicationGateways') }
+    [pscustomobject]@{ Name = 'AzureCosmosDocumentDbClusters'; ResourceTypes = @('Microsoft.DocumentDB/mongoClusters') }
+    [pscustomobject]@{ Name = 'AzureFrontDoor'; ResourceTypes = @('Microsoft.Cdn/profiles') }
+    [pscustomobject]@{ Name = 'CassandraManagedInstance'; ResourceTypes = @('Microsoft.DocumentDB/cassandraClusters') }
+    [pscustomobject]@{ Name = 'ContainerRegistry'; ResourceTypes = @('Microsoft.ContainerRegistry/registries') }
+    [pscustomobject]@{ Name = 'CosmosDbAccount'; ResourceTypes = @('Microsoft.DocumentDB/databaseAccounts') }
+    [pscustomobject]@{ Name = 'CosmosDbPostgresCluster'; ResourceTypes = @('Microsoft.DBforPostgreSQL/serverGroupsv2') }
+    [pscustomobject]@{ Name = 'CosmosDbTable'; ResourceTypes = @('Microsoft.DocumentDB/databaseAccounts/tables') }
+    [pscustomobject]@{ Name = 'Cosmosdbfleet'; ResourceTypes = @('Microsoft.DocumentDB/fleets') }
+    [pscustomobject]@{ Name = 'DataFactory'; ResourceTypes = @('Microsoft.DataFactory/factories') }
+    [pscustomobject]@{ Name = 'EventGridDomain'; ResourceTypes = @('Microsoft.EventGrid/domains') }
+    [pscustomobject]@{ Name = 'FileShare'; ResourceTypes = @('Microsoft.FileShares/fileShares') }
+    [pscustomobject]@{ Name = 'Firewall'; ResourceTypes = @('Microsoft.Network/azureFirewalls') }
+    [pscustomobject]@{ Name = 'FunctionApp'; ResourceTypes = @('Microsoft.Web/sites') }
+    [pscustomobject]@{ Name = 'KeyVault'; ResourceTypes = @('Microsoft.KeyVault/vaults') }
+    [pscustomobject]@{ Name = 'LoadBalancer'; ResourceTypes = @('Microsoft.Network/loadBalancers') }
+    [pscustomobject]@{ Name = 'LocalNetworkGateway'; ResourceTypes = @('Microsoft.Network/localNetworkGateways') }
+    [pscustomobject]@{ Name = 'ManagedClusters'; ResourceTypes = @('Microsoft.ContainerService/managedClusters') }
+    [pscustomobject]@{ Name = 'MysqlFlexibleServer'; ResourceTypes = @('Microsoft.DBforMySQL/flexibleServers') }
+    [pscustomobject]@{ Name = 'NatGateway'; ResourceTypes = @('Microsoft.Network/natGateways') }
+    [pscustomobject]@{ Name = 'PgsqlFlexibleServer'; ResourceTypes = @('Microsoft.DBforPostgreSQL/flexibleServers') }
+    [pscustomobject]@{ Name = 'PublicIpAddress'; ResourceTypes = @('Microsoft.Network/publicIPAddresses') }
+    [pscustomobject]@{ Name = 'RedisCache'; ResourceTypes = @('Microsoft.Cache/Redis') }
+    [pscustomobject]@{ Name = 'Relay'; ResourceTypes = @('Microsoft.Relay/namespaces') }
+    [pscustomobject]@{ Name = 'ServiceBus'; ResourceTypes = @('Microsoft.ServiceBus/namespaces') }
+    [pscustomobject]@{ Name = 'SignalR'; ResourceTypes = @('Microsoft.SignalRService/SignalR') }
+    [pscustomobject]@{ Name = 'SqlElasticPool'; ResourceTypes = @('Microsoft.Sql/servers/elasticPools') }
+    [pscustomobject]@{ Name = 'SqlManagedInstance'; ResourceTypes = @('Microsoft.Sql/managedInstances') }
+    [pscustomobject]@{ Name = 'SqlManagedInstancePool'; ResourceTypes = @('Microsoft.Sql/instancePools') }
+    [pscustomobject]@{ Name = 'SqlServer'; ResourceTypes = @('Microsoft.Sql/servers') }
+    [pscustomobject]@{ Name = 'TrafficManagerProfile'; ResourceTypes = @('Microsoft.Network/trafficManagerProfiles') }
+    [pscustomobject]@{ Name = 'VirtualNetwork'; ResourceTypes = @('Microsoft.Network/virtualNetworks') }
+    [pscustomobject]@{ Name = 'VirtualNetworkGateway'; ResourceTypes = @('Microsoft.Network/virtualNetworkGateways') }
+    [pscustomobject]@{ Name = 'WebPubSub'; ResourceTypes = @('Microsoft.SignalRService/WebPubSub') }
+    [pscustomobject]@{ Name = 'StorageAccount'; ResourceTypes = @('Microsoft.Storage/storageAccounts') }
+    [pscustomobject]@{ Name = 'ManagedRedis'; ResourceTypes = @('Microsoft.Cache/redisEnterprise') }
+    [pscustomobject]@{ Name = 'DiskAccess'; ResourceTypes = @('Microsoft.Compute/diskAccesses') }
+    [pscustomobject]@{ Name = 'DiskEncryptionSet'; ResourceTypes = @('Microsoft.Compute/diskEncryptionSets') }
+)
   
 # Normalize types  
 if ($Types) {  
@@ -506,15 +562,15 @@ if ($Types) {
         }
     }  
     if ($invalidTypes.Count -gt 0) {
-        Write-Host "Invalid type(s) specified: $($invalidTypes -join ', '). Valid types are: VM, Storage, FileShare, NetApp, SQL, Cosmos, AKS" -ForegroundColor Red
+        Write-Host "Invalid type(s) specified: $($invalidTypes -join ', '). Valid types are: VM, Storage, FileShare, NetApp, SQL, Cosmos, AKS, CloudConfig" -ForegroundColor Red
     }
     if ($Selected.Count -eq 0) {  
-        Write-Host "No valid -Types specified. Use: VM, Storage, FileShare, NetApp, SQL, Cosmos, AKS" -ForegroundColor Red
+        Write-Host "No valid -Types specified. Use: VM, Storage, FileShare, NetApp, SQL, Cosmos, AKS, CloudConfig" -ForegroundColor Red
         exit 1  
     }  
 } else {  
     $Selected = @{}  
-    $ResourceTypeMap.Keys | ForEach-Object { $Selected[$_] = $true }  
+    $ResourceTypeMap.Keys | ForEach-Object { $Selected[$_] = $true }
 }
 
 # Early kubectl availability check if AKS is selected
@@ -576,6 +632,7 @@ $ResourceTypeModules = @{
     SQL = @('Az.Accounts', 'Az.Sql', 'Az.MySql', 'Az.PostgreSql', 'Az.Monitor')
     COSMOS = @('Az.Accounts', 'Az.CosmosDB', 'Az.Monitor')
     AKS = @('Az.Accounts', 'Az.Aks', 'Az.Resources')
+    CLOUDCONFIG = @('Az.Accounts', 'Az.Resources')
 }
 
 # Load modules  
@@ -592,13 +649,24 @@ if ($allSubs -isnot [array]) { $allSubs = @($allSubs) }
 
 # Filter subscriptions if specified
 if ($Subscriptions) {
+    $subscriptionFilters = @(
+        $Subscriptions |
+            ForEach-Object { $_ -split ',' } |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+    )
+    if ($subscriptionFilters.Count -eq 0) {
+        Write-Error "No non-empty subscription names or IDs were provided."
+        exit 1
+    }
+
     Write-Host "Filtering subscriptions based on provided list..." -ForegroundColor Yellow
     $subs = @()
     $notFoundSubs = @()
     
-    foreach ($subFilter in $Subscriptions) {
-        # Trim whitespace from the filter
-        $cleanSubFilter = $subFilter.Trim()
+    foreach ($subFilter in $subscriptionFilters) {
+        $cleanSubFilter = $subFilter
         
         # Try exact match first (case-insensitive for names)
         $matchedSubs = $allSubs | Where-Object { 
@@ -655,6 +723,7 @@ $PostgreSQLServers = @()
 $AKSClusters = @()
 $AKSPersistentVolumes = @()
 $AKSPersistentVolumeClaims = @()
+$CloudConfigResources = @()
 
 # Process each subscription sequentially
 $subIdx = 0
@@ -665,6 +734,67 @@ foreach ($sub in $subs) {
     $ErrorActionPreference = "Stop"
     Set-AzContext -SubscriptionId $sub.Id | Out-Null
   
+    if ($Selected.CLOUDCONFIG) {
+        $cloudConfigTypeIndex = 0
+        foreach ($definition in $CloudConfigResourceDefinitions) {
+            $cloudConfigTypeIndex++
+            $typeStarted = Get-Date
+            $typeResourceStart = $CloudConfigResources.Count
+            $typeWarningCount = 0
+            $armTypes = $definition.ResourceTypes -join ', '
+            $percentComplete = [int](100 * ($cloudConfigTypeIndex - 1) / $CloudConfigResourceDefinitions.Count)
+
+            Write-Progress -Id 10 -ParentId 1 -Activity "Processing CloudConfig Resource Types" `
+                -Status "Subscription $($sub.Name) | $($definition.Name) | $cloudConfigTypeIndex of $($CloudConfigResourceDefinitions.Count)" `
+                -PercentComplete $percentComplete
+            Write-Host "Starting CloudConfig resource type '$($definition.Name)' in subscription '$($sub.Name)' (ARM type: $armTypes)" -ForegroundColor Cyan
+
+            foreach ($armType in $definition.ResourceTypes) {
+                try {
+                    $resources = @(Get-AzResource -ResourceType $armType -ErrorAction Stop)
+                    foreach ($resource in $resources) {
+                        if ($definition.Name -eq 'FunctionApp' -and $resource.Kind -notmatch 'functionapp') {
+                            continue
+                        }
+                        if ($definition.Name -eq 'AppService' -and $resource.Kind -match 'functionapp') {
+                            continue
+                        }
+                        if ($definition.Name -eq 'AzureFrontDoor' -and $resource.Kind -notmatch 'frontdoor') {
+                            continue
+                        }
+
+                        $CloudConfigResources += [pscustomobject]@{
+                            Subscription    = $sub.Name
+                            SubscriptionId  = $sub.Id
+                            ResourceGroup   = $resource.ResourceGroupName
+                            ResourceName    = $resource.Name
+                            ResourceId      = $resource.ResourceId
+                            ResourceType    = $definition.Name
+                            ArmResourceType = if ([string]::IsNullOrWhiteSpace($resource.Type)) { $armType } else { $resource.Type }
+                            Kind            = $resource.Kind
+                            Region          = if ([string]::IsNullOrWhiteSpace($resource.Location)) { 'global' } else { $resource.Location }
+                        }
+                    }
+                }
+                catch {
+                    $typeWarningCount++
+                    $errorMessage = $_.Exception.Message
+                    if ($errorMessage -match '(?i)authorization|authorisation|forbidden|permission|access denied|\b403\b') {
+                        Write-Warning "CloudConfig permission warning for '$($definition.Name)' ($armType) in '$($sub.Name)'. Reader access may be missing for this resource type. $errorMessage"
+                    }
+                    else {
+                        Write-Warning "CloudConfig discovery warning for '$($definition.Name)' ($armType) in '$($sub.Name)': $errorMessage"
+                    }
+                }
+            }
+
+            $typeResourceCount = $CloudConfigResources.Count - $typeResourceStart
+            $elapsedSeconds = [math]::Round(((Get-Date) - $typeStarted).TotalSeconds, 1)
+            Write-Host "Completed CloudConfig resource type '$($definition.Name)' in subscription '$($sub.Name)': $typeResourceCount resource(s), $typeWarningCount warning(s), $elapsedSeconds second(s)" -ForegroundColor Cyan
+        }
+        Write-Progress -Id 10 -Activity "Processing CloudConfig Resource Types" -Completed
+    }
+
     # VMs  
     if ($Selected.VM) {  
         try {
@@ -1930,6 +2060,7 @@ if ($Selected.COSMOS) { Write-Host "Total CosmosDB Accounts found: $($CosmosDBs.
 if ($Selected.AKS) { Write-Host "Total AKS Clusters found: $($AKSClusters.Count)" -ForegroundColor Cyan }
 if ($Selected.AKS) { Write-Host "Total AKS Persistent Volumes found: $($AKSPersistentVolumes.Count)" -ForegroundColor Cyan }
 if ($Selected.AKS) { Write-Host "Total AKS Persistent Volume Claims found: $($AKSPersistentVolumeClaims.Count)" -ForegroundColor Cyan }
+if ($Selected.CLOUDCONFIG) { Write-Host "Total CloudConfig resources found: $($CloudConfigResources.Count)" -ForegroundColor Cyan }
 
 # Write all resources to CSV files
 Write-Progress -Id 5 -Activity "Generating Output Files" -Status "Writing CSV files..." -PercentComplete 0
@@ -1998,6 +2129,20 @@ if ($Selected.AKS -and $AKSPersistentVolumeClaims.Count) {
     Write-Progress -Id 5 -Activity "Generating Output Files" -Status "Writing AKS Persistent Volume Claims CSV..." -PercentComplete 98
     $AKSPersistentVolumeClaims | Export-Csv (Join-Path $outdir "azure_aks_persistent_volume_claims_$dateStr.csv") -NoTypeInformation
     Write-Host "azure_aks_persistent_volume_claims_$dateStr.csv file has been written to $outdir" -ForegroundColor Cyan
+}
+if ($Selected.CLOUDCONFIG) {
+    foreach ($definition in $CloudConfigResourceDefinitions) {
+        $typeResources = @(
+            $CloudConfigResources |
+                Where-Object { $_.ResourceType -eq $definition.Name } |
+                Sort-Object Subscription, ResourceGroup, ResourceName
+        )
+        if ($typeResources.Count -gt 0) {
+            $fileName = "azure_cloudconfig_$($definition.Name)_$dateStr.csv"
+            $typeResources | Export-Csv -LiteralPath (Join-Path $outdir $fileName) -NoTypeInformation
+            Write-Host "$fileName file has been written to $outdir" -ForegroundColor Cyan
+        }
+    }
 }
 
 # Create comprehensive summary CSV  
@@ -2190,6 +2335,19 @@ foreach ($k in $ResourceTypeMap.Keys) {
             $totalSize = [math]::Round($totalPVStorageGB, 2)
             $totalSizeTB = [math]::Round($totalPVStorageGB / 1000, 4)
             $totalSizeTiB = [math]::Round($totalPVStorageGB / 1024, 4)
+        } elseif ($k -eq "CLOUDCONFIG" -and $CloudConfigResources.Count -gt 0) {
+            foreach ($resourceTypeGroup in ($CloudConfigResources | Group-Object ResourceType)) {
+                $summaryRows += [PSCustomObject]@{
+                    Subscription = "All"
+                    ResourceType = "CloudConfig: $($resourceTypeGroup.Name)"
+                    Region = "All"
+                    Count = $resourceTypeGroup.Count
+                    TotalSizeGB = ""
+                    TotalSizeTB = ""
+                    TotalSizeTiB = ""
+                }
+            }
+            $count = 0
         }
         
         # Only add summary row if we have resources of this type
@@ -2460,6 +2618,25 @@ if ($AKSClusters.Count -gt 0 -and $Selected.AKS) {
     } | Sort-Object Region
 
     $summaryRows += $aksRegionalSummary
+}
+
+if ($CloudConfigResources.Count -gt 0 -and $Selected.CLOUDCONFIG) {
+    $cloudConfigRegionalSummary = $CloudConfigResources |
+        Group-Object ResourceType, Region |
+        ForEach-Object {
+            $first = $_.Group[0]
+            [PSCustomObject]@{
+                Subscription = "All"
+                ResourceType = "CloudConfig: $($first.ResourceType)"
+                Region = $first.Region
+                Count = $_.Count
+                TotalSizeGB = ""
+                TotalSizeTB = ""
+                TotalSizeTiB = ""
+            }
+        } |
+        Sort-Object ResourceType, Region
+    $summaryRows += $cloudConfigRegionalSummary
 }
 
 # Add gap after overall summary
@@ -2967,6 +3144,47 @@ foreach ($sub in $subs) {
             } | Sort-Object Region
             
             $summaryRows += $aksRegionalBreakdown
+        }
+    }
+
+    if ($Selected.CLOUDCONFIG) {
+        $subscriptionCloudConfigResources = @(
+            $CloudConfigResources |
+                Where-Object { $_.Subscription -eq $subscriptionName }
+        )
+        if ($subscriptionCloudConfigResources.Count -gt 0) {
+            $cloudConfigTypeBreakdown = $subscriptionCloudConfigResources |
+                Group-Object ResourceType |
+                ForEach-Object {
+                    [PSCustomObject]@{
+                        Subscription = $subscriptionName
+                        ResourceType = "CloudConfig: $($_.Name)"
+                        Region = "All"
+                        Count = $_.Count
+                        TotalSizeGB = ""
+                        TotalSizeTB = ""
+                        TotalSizeTiB = ""
+                    }
+                } |
+                Sort-Object ResourceType
+            $summaryRows += $cloudConfigTypeBreakdown
+
+            $cloudConfigRegionalBreakdown = $subscriptionCloudConfigResources |
+                Group-Object ResourceType, Region |
+                ForEach-Object {
+                    $first = $_.Group[0]
+                    [PSCustomObject]@{
+                        Subscription = $subscriptionName
+                        ResourceType = "CloudConfig: $($first.ResourceType)"
+                        Region = $first.Region
+                        Count = $_.Count
+                        TotalSizeGB = ""
+                        TotalSizeTB = ""
+                        TotalSizeTiB = ""
+                    }
+                } |
+                Sort-Object ResourceType, Region
+            $summaryRows += $cloudConfigRegionalBreakdown
         }
     }
     
