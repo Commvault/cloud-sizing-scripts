@@ -59,6 +59,26 @@
 .PARAMETER ExternalId
     External ID required for cross-account role assumption (Optional).
 
+.PARAMETER OutputFormat
+    Excel, Json or Both (default: Both). The JSON report is produced only when
+    CVAWSProtectionAssessment.ps1 is present next to this script.
+
+.PARAMETER SkipProtectionAssessment
+    Do not load the data protection assessment. The script then produces the sizing inventory only.
+
+.PARAMETER BackupFreshHours
+    Protection assessment: a backup newer than this is considered fresh (default 48).
+
+.PARAMETER BackupStaleDays
+    Protection assessment: a backup older than this is considered stale (default 7).
+
+.PARAMETER MinRetentionDays
+    Protection assessment: retention shorter than this raises a finding (default 7).
+
+.PARAMETER SignatureFile
+    Protection assessment: optional JSON file of additional backup tool signatures.
+    Format: [ { "tool": "AcmeBackup", "pattern": "acme|acmebkp" } ]
+
 .PARAMETER Services
     Comma-separated list of AWS services to inventory. 
     Valid values: EC2, S3, EFS, FSX, FSX_SVM, RDS, DynamoDB, Redshift, EKS, DocumentDB, UnattachedVolumes, All
@@ -90,6 +110,12 @@
 
     - comprehensive_all_aws_accounts_summary_YYYY-MM-DD_HHMMSS.xlsx
         – Consolidated report across all AWS accounts with the same summary + details structure
+
+    - Data protection assessment reporting
+        – Produced only when CVAWSProtectionAssessment.ps1 is present next to this script:
+            • "Protection Summary", "Risk Findings", "Rule Reference" and "How To Read" worksheets
+            • protection columns on the EC2/S3/RDS/Unattached Volume detail sheets
+            • aws_protection_report_YYYY-MM-DD_HHMMSS.json (unless -OutputFormat Excel)
 
     - aws_sizing_script_output_YYYY-MM-DD_HHMMSS.log
         – Complete execution log
@@ -131,6 +157,12 @@ param (
     [switch]$DebugBucketTags,
     [switch]$EnableTagProcessing,
     [switch]$SelectiveZipping = $true,
+    [ValidateSet('Excel','Json','Both')][string]$OutputFormat = 'Both',
+    [switch]$SkipProtectionAssessment,
+    [ValidateRange(1,720)][int]$BackupFreshHours = 48,
+    [ValidateRange(1,365)][int]$BackupStaleDays = 7,
+    [ValidateRange(1,365)][int]$MinRetentionDays = 7,
+    [string]$SignatureFile,
     [ValidateSet(
         'EC2',
         'S3',
@@ -426,6 +458,32 @@ $baseOutputEKS = "aws_eks_info"
 $baseOutputDocumentDB = "aws_documentdb_info"
 $archiveFileName = "aws_sizing_results_$date_string.zip"
 $archiveFile = Join-Path $script:Config.OutputPath $archiveFileName
+
+# Optional data protection assessment. When CVAWSProtectionAssessment.ps1 is not present, or
+# -SkipProtectionAssessment is used, this script produces the sizing inventory only.
+$script:ProtectionReady = $false
+$script:ProtectionJsonFile = "aws_protection_report_$date_string.json"
+$script:WantExcel = ($OutputFormat -in @('Excel','Both'))
+$script:WantJson = ($OutputFormat -in @('Json','Both'))
+
+if (-not $SkipProtectionAssessment.IsPresent) {
+    $addOnRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    $protectionAddOn = Join-Path $addOnRoot 'CVAWSProtectionAssessment.ps1'
+    if (Test-Path $protectionAddOn) {
+        try {
+            . $protectionAddOn
+            [void](Initialize-ProtectionAssessment -FreshHours $BackupFreshHours -StaleDays $BackupStaleDays `
+                -MinRetentionDays $MinRetentionDays -SignatureFile $SignatureFile -Regions $Regions)
+        }
+        catch {
+            $script:ProtectionReady = $false
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Could not load the data protection assessment: $($_.Exception.Message). Continuing with sizing inventory only." -ForegroundColor Yellow
+        }
+    }
+    else {
+        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] CVAWSProtectionAssessment.ps1 not found in $addOnRoot. Running sizing inventory only." -ForegroundColor Yellow
+    }
+}
 
 function Show-ScriptProgress {
     param(
@@ -1092,6 +1150,10 @@ function Process-EC2Instance {
         VolumeDetails = ($ebsVolumes | ForEach-Object { "$($_.VolumeId):$($_.Size)GB:$($_.VolumeType)" }) -join ";"
     }
 
+    if ($script:ProtectionReady) {
+        Add-ResourceProtection -Service 'EC2' -Item $Item -Object $ec2Obj -Credential $Credential -Region $Region -AccountInfo $AccountInfo -AccountAlias $AccountAlias -Extra @{ Volumes = $ebsVolumes }
+    }
+
     Add-TagProperties -Object $ec2Obj -Tags $instanceTags
 
     return $ec2Obj
@@ -1223,6 +1285,10 @@ function Process-S3Bucket {
             Add-Member -InputObject $s3Obj -NotePropertyName "${storageClass}_SizeGB" -NotePropertyValue $classSizes.SizeGB -Force
             Add-Member -InputObject $s3Obj -NotePropertyName "${storageClass}_SizeTiB" -NotePropertyValue $classSizes.SizeTiB -Force
             Add-Member -InputObject $s3Obj -NotePropertyName "${storageClass}_SizeTB" -NotePropertyValue $classSizes.SizeTB -Force
+        }
+
+        if ($script:ProtectionReady) {
+            Add-ResourceProtection -Service 'S3' -Item $Item -Object $s3Obj -Credential $Credential -Region $actualRegion -AccountInfo $AccountInfo -AccountAlias $AccountAlias
         }
 
         Add-TagProperties -Object $s3Obj -Tags $bucketTags
@@ -1804,6 +1870,10 @@ function Process-UnattachedVolume {
         SizeTB = $sizes.SizeTB
     }
 
+    if ($script:ProtectionReady) {
+        Add-ResourceProtection -Service 'UnattachedVolumes' -Item $Item -Object $volumeObj -Credential $Credential -Region $Region -AccountInfo $AccountInfo -AccountAlias $AccountAlias
+    }
+
     Add-TagProperties -Object $volumeObj -Tags $volumeTags
 
     return $volumeObj
@@ -1893,6 +1963,10 @@ function Process-RDSInstance {
                 Write-ScriptOutput "Skipping tag fetch for RDS $($Item.DBInstanceIdentifier) (RequiresTagProcessing = false)" -Level Info
             }
         } catch { }
+
+        if ($script:ProtectionReady) {
+            Add-ResourceProtection -Service 'RDS' -Item $Item -Object $rdsObj -Credential $Credential -Region $Region -AccountInfo $AccountInfo -AccountAlias $AccountAlias
+        }
 
         return $rdsObj
     } catch {
@@ -2543,8 +2617,9 @@ function New-AccountLevelSummary {
         foreach ($sheetName in $detailSheets.Keys) {
             if ($detailSheets[$sheetName] -and $detailSheets[$sheetName].Count -gt 0) {
                 if ($sheetName -eq "S3 Details") {
-                    $dataSheets[$sheetName] = $detailSheets[$sheetName] |
-                        Select-Object AwsAccountId, AwsAccountAlias, Region, BucketName, ObjectCount, CreationDate, SizeGiB, SizeTiB, SizeGB, SizeTB
+                    $s3Cols = @('AwsAccountId','AwsAccountAlias','Region','BucketName','ObjectCount','CreationDate','SizeGiB','SizeTiB','SizeGB','SizeTB')
+                    if ($script:ProtectionReady) { $s3Cols += Get-ProtectionDetailColumns }
+                    $dataSheets[$sheetName] = $detailSheets[$sheetName] | Select-Object $s3Cols
                 }
                 elseif ($sheetName -eq "FSx SVM Details") {
                     $svmItems = $detailSheets[$sheetName]
@@ -2569,6 +2644,8 @@ function New-AccountLevelSummary {
         if (-not $ExcludeCloudConfig) {
             Add-BillableSheets -DataSheets $dataSheets -AccountIds @($AccountId)
         }
+        if ($script:ProtectionReady) { Add-ProtectionSheets -DataSheets $dataSheets -AccountId $AccountId }
+
         $result = Export-DataToExcel -FilePath $accountSummaryFile -DataSheets $dataSheets
 
         if ($result) {
@@ -2632,8 +2709,10 @@ function Export-ServiceCSVFiles {
                 }
 
                 if ($serviceName -eq 'S3') {
+                    $s3CsvCols = @('AwsAccountId','AwsAccountAlias','Region','BucketName','ObjectCount','CreationDate','SizeGiB','SizeTiB','SizeGB','SizeTB')
+                    if ($script:ProtectionReady) { $s3CsvCols += Get-ProtectionDetailColumns }
                     $export.Data |
-                        Select-Object AwsAccountId, AwsAccountAlias, Region, BucketName, ObjectCount, CreationDate, SizeGiB, SizeTiB, SizeGB, SizeTB |
+                        Select-Object $s3CsvCols |
                         Export-Csv -Path $export.File -NoTypeInformation
                 }
                 else {
@@ -2669,6 +2748,7 @@ function Export-DataToExcel {
             Remove-Item $FilePath -Force
         }
         $worksheetOrder = @(
+            "Protection Summary", "Risk Findings", "Rule Reference", "How To Read",
             "EC2 Summary", "S3 Summary","EFS Summary", "FSX Summary","FSx SVM Summary",
             "RDS Summary", "DynamoDB Summary", "Redshift Summary","DocumentDB Summary","EKS Summary", "Unattached Volume Summary",
             "Cloud Config Billable Summary",
@@ -2972,7 +3052,9 @@ function Invoke-AWSDataCollection {
 
         Write-ScriptOutput "Region processing completed for account $($accountInfo.Account)" -Level Success
 
-        New-AccountLevelSummary -AccountId $accountInfo.Account -AccountAlias $accountInfo.AccountAlias
+        if ($script:WantExcel) {
+            New-AccountLevelSummary -AccountId $accountInfo.Account -AccountAlias $accountInfo.AccountAlias
+        }
     }
     catch {
         Write-ScriptOutput "Error in AWS data collection: $_" -Level Error
@@ -3358,8 +3440,9 @@ function ComprehensiveSummary {
         foreach ($sheetName in $detailSheets.Keys) {
             if ($detailSheets[$sheetName] -and $detailSheets[$sheetName].Count -gt 0) {
                 if ($sheetName -eq "S3 Details") {
-                    $dataSheets[$sheetName] = $detailSheets[$sheetName] |
-                        Select-Object AwsAccountId, AwsAccountAlias, Region, BucketName, ObjectCount, CreationDate, SizeGiB, SizeTiB, SizeGB, SizeTB
+                    $s3Cols = @('AwsAccountId','AwsAccountAlias','Region','BucketName','ObjectCount','CreationDate','SizeGiB','SizeTiB','SizeGB','SizeTB')
+                    if ($script:ProtectionReady) { $s3Cols += Get-ProtectionDetailColumns }
+                    $dataSheets[$sheetName] = $detailSheets[$sheetName] | Select-Object $s3Cols
                 }
                 elseif ($sheetName -eq "FSx SVM Details") {
                     $svmItems = $detailSheets[$sheetName]
@@ -3384,6 +3467,8 @@ function ComprehensiveSummary {
         if (-not $ExcludeCloudConfig) {
             Add-BillableSheets -DataSheets $dataSheets -AccountIds @($script:BillableDataByAccount.Keys) -IncludeAccountTotals
         }
+        if ($script:ProtectionReady) { Add-ProtectionSheets -DataSheets $dataSheets }
+
         $result = Export-DataToExcel -FilePath $comprehensiveFile -DataSheets $dataSheets
 
         if ($result) {
@@ -3742,7 +3827,6 @@ try {
     Write-ScriptOutput "Script supports the following services: $($script:ServiceRegistry.Keys -join ', ')" -Level Info
 
     $requiredModules = @(
-    'ImportExcel',
     'AWS.Tools.Common',
     'AWS.Tools.EC2',
     'AWS.Tools.S3',
@@ -3757,6 +3841,7 @@ try {
     'AWS.Tools.EKS',
     'AWS.Tools.DocDB'
     )
+    if ($script:WantExcel) { $requiredModules = @('ImportExcel') + $requiredModules }
 
     $missingModules = @()
     foreach ($module in $requiredModules) {
@@ -3794,7 +3879,18 @@ try {
     Write-ScriptOutput "Accounts processed: $($script:AccountsProcessed.Count)" -Level Info
 
     if ($script:AccountsProcessed.Count -gt 0) {
-        ComprehensiveSummary
+        if ($script:WantExcel) { ComprehensiveSummary }
+
+        if ($script:ProtectionReady) {
+            if ($script:WantJson) {
+                $jsonPath = Join-Path $script:Config.OutputPath $script:ProtectionJsonFile
+                if (Export-ProtectionJson -Path $jsonPath) {
+                    Write-ScriptOutput "JSON protection report created: $script:ProtectionJsonFile" -Level Success
+                    $script:AllOutputFiles.Add($script:ProtectionJsonFile) | Out-Null
+                }
+            }
+            Write-ProtectionBanner
+        }
     }
 
     foreach ($account in $script:AccountsProcessed) {
