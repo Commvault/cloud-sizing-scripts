@@ -21,6 +21,36 @@ The script also creates a Cloud Config-style billable resource inventory by quer
 The inventory captures **provisioned size details for applicable services** (and **used size for S3**), along with other configuration and metadata information.  
 Results are exported as timestamped Excel workbooks and consolidated ZIP archives for easy sharing and reporting.
 
+## Data Protection Assessment
+
+When `CVAWSProtectionAssessment.ps1` is present in the same folder, the sizing script loads it automatically and additionally reports **whether the inventoried data is protected, by what, and what is wrong with that protection**. If the file is not present, or `-SkipProtectionAssessment` is used, the script produces the sizing inventory only.
+
+**Assessed services:** EC2 and attached EBS volumes, unattached EBS volumes, RDS and Aurora, and S3. Every other inventoried service is reported as `NotAssessed` with a stated reason.
+
+**What it determines for each resource:**
+- What holds a recoverable copy — AWS Backup, Data Lifecycle Manager, RDS automated backups and point-in-time recovery, S3 versioning, Object Lock or replication, or a third-party backup product
+- How recent the most recent recovery point is, and how long it is retained
+- What is wrong with the protection in place, with the remediation for each finding
+- What could not be determined, and why
+
+**Protection status values:**
+
+| Status | Meaning |
+|---|---|
+| `Protected` | A recoverable copy exists and no High or Critical finding applies |
+| `AtRisk` | Protection exists but a High or Critical finding applies — for example stale backups or partial volume coverage |
+| `Unprotected` | No backup, snapshot, PITR, versioning, replication or AWS Backup coverage was found, and every evidence source was read successfully |
+| `NotAssessed` | Protection could not be determined — a permission was denied, a module was missing, an API failed, or the service is not assessed |
+| `NotApplicable` | Nothing to protect, for example an instance with only instance-store storage |
+
+Resources are classified by two independent factors. Whether a recoverable copy exists determines `Protected` versus `Unprotected`; findings only determine whether something already protected is downgraded to `AtRisk`. Only High and Critical findings change a status — Medium and Low findings are reported for action but do not reclassify the resource.
+
+**Backup tool identification.** AWS does not record which product created a snapshot, so tool identity is inferred from tags, resource identifiers, descriptions and snapshot cadence, matched against 20 built-in signatures. Every inferred attribution is reported with its basis, confidence and the exact evidence matched, and is flagged as inferred rather than confirmed. Additional signatures can be supplied with `-SignatureFile`.
+
+**Missing evidence is never reported as missing protection.** If a required source cannot be read, the affected resources are reported as `NotAssessed` and the cause is recorded in the `collectionGaps` section of the JSON report, so that a permissions gap is never presented as an absence of backup.
+
+**Rules.** 27 rules are evaluated, covering backup coverage and freshness, retention, deletion protection, immutability and Vault Lock, cross-region copies, replication, encryption, and AWS Backup job failures. The complete catalog — rule ID, severity, business reason and remediation — is published in the **Rule Reference** worksheet and in the `ruleCatalog` section of the JSON report.
+
 ## Requirements
 - **PowerShell 7**  
   Download: https://github.com/PowerShell/PowerShell/releases  
@@ -41,6 +71,10 @@ Results are exported as timestamped Excel workbooks and consolidated ZIP archive
   - AWS.Tools.ElasticFileSystem  
   - AWS.Tools.EKS  
   - AWS.Tools.DocDB
+
+- **Optional PowerShell Modules** (data protection assessment)  
+  - AWS.Tools.Backup — strongly recommended. Without it, AWS Backup coverage cannot be ruled out and resources with no other evidence are reported as `NotAssessed` rather than `Unprotected`.  
+  - AWS.Tools.DLM — lists Data Lifecycle Manager policies. Without it, DLM-created snapshots are still recognized by their `aws:dlm` tags.
   
 Execution Instructions
 ----------------------
@@ -115,6 +149,15 @@ Method 2 — Run locally
 - -Services EC2,S3,RDS — Comma-separated list of services to inventory (see **Service Filtering** below).
 - -CloudConfigOnly — Collect Cloud Config billable resource inventory without running regular service sizing collectors.
 - -ExcludeCloudConfig — Skip Cloud Config billable resource inventory and its report sheets.
+
+**Data protection assessment parameters**
+- -OutputFormat Excel|Json|Both — output to produce (default: `Both`). The JSON report requires `CVAWSProtectionAssessment.ps1`.
+- -SkipProtectionAssessment — do not load the protection assessment; produce the sizing inventory only.
+- -BackupFreshHours 48 — a backup newer than this is considered fresh.
+- -BackupStaleDays 7 — a backup older than this is considered stale and raises a High finding.
+- -MinRetentionDays 7 — retention shorter than this raises a finding.
+- -SignatureFile "<path>" — JSON file of additional backup tool signatures, in the form `[ { "tool": "AcmeBackup", "pattern": "acme|acmebkp" } ]`.
+
 
 **Service Filtering:**
 
@@ -199,6 +242,16 @@ aws_secret_access_key = <SecretKey2>
 
 # Collect only Cloud Config billable resource inventory
 ./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -CloudConfigOnly
+
+# Sizing inventory only - skip the data protection assessment
+./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -SkipProtectionAssessment
+
+# JSON protection report only, with a stricter backup freshness expectation
+./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -OutputFormat Json -BackupStaleDays 3
+
+# Add custom backup tool signatures
+./CVAWSCloudSizingScript.ps1 -DefaultProfile -Regions "us-east-1" -SignatureFile ".\signatures.json"
+
 ```
 
 
@@ -209,6 +262,16 @@ Files are written to the working directory with timestamps:
 - `comprehensive_all_aws_accounts_summary_YYYY-MM-DD_HHMMSS.xlsx` — consolidated workbook
 - `aws_sizing_script_output_YYYY-MM-DD_HHMMSS.log` — execution log
 - `aws_sizing_results_YYYY-MM-DD_HHMMSS.zip` — ZIP archive 
+
+**Additional outputs when the data protection assessment is loaded:**
+- `aws_protection_report_YYYY-MM-DD_HHMMSS.json` — complete machine-readable report: every resource with its size, protection status, the mechanisms protecting it with supporting evidence, all findings, collection gaps, backup infrastructure detail, and the full rule catalog. Produced unless `-OutputFormat Excel` is specified.
+- Four worksheets at the front of each workbook:
+  - **Protection Summary** — counts and data volume by status, per service
+  - **Risk Findings** — one row per finding with severity, detail and remediation
+  - **Rule Reference** — all 27 rules, which of them set `AtRisk`, and occurrences in this report
+  - **How To Read** — definitions of every status, severity, detection basis and confidence level
+- Protection columns on the EC2, S3, RDS and Unattached Volume detail sheets: `ProtectionStatus`, `ProtectedBy`, `DetectedTools`, `LastBackupTimeUtc`, `BackupAgeHours`, `RetentionDays`, `FindingCount`, `HighestSeverity`, `TopFinding`
+- A protection and risk summary printed at the end of the run
 
 
 Required IAM Permissions
@@ -260,6 +323,50 @@ The executing user/role must have the following IAM permissions for the script t
     ]
 }
 ```
+
+**Additional IAM permissions for the data protection assessment**
+
+These are required only when `CVAWSProtectionAssessment.ps1` is used. Without them the assessment still runs, but the affected resources are reported as `NotAssessed` rather than `Unprotected`, and the cause is recorded in the `collectionGaps` section of the JSON report.
+
+```json
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Action": [
+                "backup:ListProtectedResources",
+                "backup:ListBackupPlans",
+                "backup:GetBackupPlan",
+                "backup:ListBackupVaults",
+                "backup:DescribeRegionSettings",
+                "backup:ListBackupJobs",
+                "dlm:GetLifecyclePolicies",
+                "dlm:GetLifecyclePolicy",
+                "ec2:DescribeSnapshots",
+                "rds:DescribeDBSnapshots",
+                "rds:DescribeDBClusterSnapshots",
+                "s3:GetBucketVersioning",
+                "s3:GetBucketObjectLockConfiguration",
+                "s3:GetReplicationConfiguration",
+                "s3:GetLifecycleConfiguration",
+                "s3:GetBucketPublicAccessBlock",
+                "s3:GetEncryptionConfiguration"
+            ],
+            "Resource": "*"
+        }
+    ]
+}
+```
+
+| Permission group | Used for |
+|---|---|
+| `backup:*` | AWS Backup coverage, plans and schedules, vault lock status, resource type opt-in, and backup job failures in the last 30 days |
+| `dlm:*` | Data Lifecycle Manager snapshot policies and their state |
+| `ec2:DescribeSnapshots` | EBS snapshot evidence, including which tool created each snapshot and the snapshot cadence |
+| `rds:DescribeDBSnapshots`, `rds:DescribeDBClusterSnapshots` | RDS and Aurora snapshot evidence and third-party tool identification |
+| `s3:Get*` | Bucket versioning, Object Lock, replication, lifecycle rules, public access block and default encryption |
+
 **Important: EKS (Kubernetes Workload)**
 - To collect in-cluster workload details (such as PVCs, Nodes), the executing IAM User/Role must be added to the EKS cluster’s `aws-auth` ConfigMap with appropriate Kubernetes Role-Based Access Control permissions. Otherwise, only basic cluster metadata will be available.
 
